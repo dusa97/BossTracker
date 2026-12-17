@@ -39,7 +39,7 @@ _BM_PATH = os.path.join(BOSS_ASSETS_DIR, "BlackMage.png")
 _SEREN_PATH = os.path.join(BOSS_ASSETS_DIR, "Seren.png")
 SEREN_AUTO_COMPLETE_MAX_PARTY = 1  # Complete All / Mark Done only tick Seren off for parties this size or smaller
 NUM_WEEKS_TO_SHOW = 4
-APP_VERSION = "v1.38"
+APP_VERSION = "v1.39"
 
 # Item Scanner (F9 tooltip capture/OCR) is built but hidden from the UI for now — flip to True
 # to bring back the tab and the F9 global hotkey. Nothing else needs to change.
@@ -144,6 +144,16 @@ BOSS_STATS = {
     ("bellona", "Normal"): (280, "SAC 450", 4_122_000_000_000_000),
     ("bellona", "Hard"): (280, "SAC 550", 13_716_000_000_000_000),
 }
+
+
+def _max_force(force):
+    """Force needed for the damage cap: ARC ×1.5 → ×1.5 damage, SAC +50 → ×1.25 damage.
+    Handles per-phase values ("SAC 150/200" → "SAC 200/250"). None when there's no requirement."""
+    kind, _, nums = (force or "").partition(" ")
+    if kind not in ("ARC", "SAC"):
+        return None
+    step = (lambda n: n * 3 // 2) if kind == "ARC" else (lambda n: n + 50)
+    return f"{kind} " + "/".join(str(step(int(n))) for n in nums.split("/")), "×1.5" if kind == "ARC" else "×1.25"
 
 
 def _fmt_hp(n):
@@ -2721,6 +2731,9 @@ class BossTrackerApp(QMainWindow):
         layout.addWidget(title)
 
         versions = [
+            ("v1.39", "2026-12-17", [
+                "Boss Info has a new 'Max Force' column: the Arcane / Sacred power needed for the damage cap. Arcane bosses: 1.5× the required ARC deals 1.5× damage. Sacred bosses: required SAC + 50 deals 1.25× damage. Two-phase bosses (e.g. Seren) show it per phase.",
+            ]),
             ("v1.38", "2026-12-17", [
                 "New 'Boss Info' tab: a card for every boss in the app (most valuable first) showing, per difficulty, the boss level, required Arcane / Sacred power, total HP, 5% of that HP, the 1-person crystal price and the tracked drops (picture + name). The search box at the top filters by boss name or drop name (e.g. 'ring box').",
                 "Stats come from the MapleStory Wiki; many HP values are the wiki's estimates. Hover HP / 5% HP / Crystal for the exact number.",
@@ -6792,7 +6805,7 @@ class BossTrackerApp(QMainWindow):
             grid = QGridLayout()
             grid.setHorizontalSpacing(18)
             grid.setVerticalSpacing(6)
-            for col, h in enumerate(("Difficulty", "Level", "Force", "HP", "5% HP", "Crystal", "Drops")):
+            for col, h in enumerate(("Difficulty", "Level", "Force", "Max Force", "HP", "5% HP", "Crystal", "Drops")):
                 hl = QLabel(h)
                 hl.setStyleSheet(f"color: #666666; font-size: 10px; font-weight: bold; {txt}")
                 grid.addWidget(hl, 0, col)
@@ -6811,9 +6824,13 @@ class BossTrackerApp(QMainWindow):
                 cell(force or "?", "#3498db" if force and force.startswith("ARC") else "#bf55ec"
                      if force and force.startswith("SAC") else "#888888", row, 2,
                      "ARC = Arcane Power, SAC = Sacred Power (two numbers = phase 1 / phase 2)")
-                cell(_fmt_hp(hp) if hp else "?", "#e74c3c", row, 3, f"{hp:,} HP (all phases)" if hp else None)
-                cell(_fmt_hp(hp // 20) if hp else "?", "#ff8a80", row, 4, f"{hp // 20:,}" if hp else None)
-                cell(_fmt_meso_short(meso), "#f0c040", row, 5, f"{meso:,} meso (1 person)")
+                mx = _max_force(force)
+                cell(f"{mx[0]}  ({mx[1]} dmg)" if mx else "—", "#2ecc71" if mx else "#888888", row, 3,
+                     "Arcane: 1.5× the required ARC → 1.5× damage\nSacred: required SAC + 50 → 1.25× damage"
+                     if mx else None)
+                cell(_fmt_hp(hp) if hp else "?", "#e74c3c", row, 4, f"{hp:,} HP (all phases)" if hp else None)
+                cell(_fmt_hp(hp // 20) if hp else "?", "#ff8a80", row, 5, f"{hp // 20:,}" if hp else None)
+                cell(_fmt_meso_short(meso), "#f0c040", row, 6, f"{meso:,} meso (1 person)")
                 drops = QHBoxLayout()
                 drops.setSpacing(10)
                 items = BOSS_DROPS.get((key, diff), [])
@@ -6833,8 +6850,8 @@ class BossTrackerApp(QMainWindow):
                     none.setStyleSheet(f"color: #555555; font-size: 11px; {txt}")
                     drops.addWidget(none)
                 drops.addStretch()
-                grid.addLayout(drops, row, 6)
-            grid.setColumnStretch(6, 1)
+                grid.addLayout(drops, row, 7)
+            grid.setColumnStretch(7, 1)
             cl.addLayout(grid)
             lay.addWidget(card)
 
