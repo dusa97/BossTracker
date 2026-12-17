@@ -39,7 +39,7 @@ _BM_PATH = os.path.join(BOSS_ASSETS_DIR, "BlackMage.png")
 _SEREN_PATH = os.path.join(BOSS_ASSETS_DIR, "Seren.png")
 SEREN_AUTO_COMPLETE_MAX_PARTY = 1  # Complete All / Mark Done only tick Seren off for parties this size or smaller
 NUM_WEEKS_TO_SHOW = 4
-APP_VERSION = "v1.37"
+APP_VERSION = "v1.38"
 
 # Item Scanner (F9 tooltip capture/OCR) is built but hidden from the UI for now — flip to True
 # to bring back the tab and the F9 global hotkey. Nothing else needs to change.
@@ -80,6 +80,77 @@ BOSS_DIFFICULTY_MAP = {
 }
 
 MONTHLY_BOSSES = {"blackmage"}
+
+# Boss Info tab: (level, required force, total HP over all phases) per (boss, difficulty).
+# From the MapleStory Wiki (Dec 2026); many HP values are the wiki's own estimates.
+BOSS_STATS = {
+    ("zakum", "Chaos"): (180, "—", 140_700_000_000),
+    ("hilla", "Hard"): (190, "—", 16_800_000_000),
+    ("pink bean", "Chaos"): (190, "—", 69_300_000_000),
+    ("pierre", "Chaos"): (190, "—", 80_000_000_000),
+    ("von bon", "Chaos"): (190, "—", 100_000_000_000),
+    ("crimson queen", "Chaos"): (190, "—", 140_000_000_000),
+    ("vellum", "Chaos"): (190, "—", 200_000_000_000),
+    ("papulatus", "Chaos"): (190, "—", 346_248_000_000),
+    ("magnus", "Hard"): (190, "—", 81_960_000_000),
+    ("cygnus", "Normal"): (190, "—", 63_000_000_000),
+    ("princess no", "Normal"): (180, "—", 500_000_000_000),
+    ("akechi mitsuhide", "Normal"): (210, "—", 700_000_000_000),
+    ("guardian angel slime", "Normal"): (220, "—", 3_430_000_000_000),
+    ("guardian angel slime", "Chaos"): (250, "—", 61_740_000_000_000),
+    ("lotus", "Normal"): (210, "—", 1_073_700_000_000),
+    ("lotus", "Hard"): (210, "—", 22_800_000_000_000),
+    ("lotus", "Extreme"): (285, "—", 1_227_200_000_000_000),
+    ("damien", "Normal"): (210, "—", 822_000_000_000),
+    ("damien", "Hard"): (210, "—", 24_660_000_000_000),
+    ("lucid", "Easy"): (230, "ARC 360", 8_220_000_000_000),
+    ("lucid", "Normal"): (230, "ARC 360", 16_440_000_000_000),
+    ("lucid", "Hard"): (230, "ARC 360", 87_732_000_000_000),
+    ("will", "Easy"): (235, "ARC 560", 11_272_800_000_000),
+    ("will", "Normal"): (250, "ARC 760", 16_909_200_000_000),
+    ("will", "Hard"): (250, "ARC 760", 84_546_000_000_000),
+    ("gloom", "Normal"): (255, "ARC 730", 17_197_000_000_000),
+    ("gloom", "Chaos"): (255, "ARC 730", 86_000_000_000_000),
+    ("vhilla", "Normal"): (250, "ARC 820", 61_225_500_000_000),
+    ("vhilla", "Hard"): (250, "ARC 900", 122_451_000_000_000),
+    ("darknell", "Normal"): (265, "ARC 850", 17_800_000_000_000),
+    ("darknell", "Hard"): (265, "ARC 850", 108_200_000_000_000),
+    ("blackmage", "Hard"): (275, "ARC 1320", 165_847_500_000_000),
+    ("blackmage", "Extreme"): (280, "ARC 1320", 3_257_047_000_000_000),
+    ("seren", "Normal"): (270, "SAC 150/200", 141_200_000_000_000),
+    ("seren", "Hard"): (275, "SAC 150/200", 328_000_000_000_000),
+    ("seren", "Extreme"): (280, "SAC 150/200", 3_949_900_000_000_000),
+    ("kalos", "Easy"): (270, "SAC 200", 238_300_000_000_000),
+    ("kalos", "Normal"): (280, "SAC 250/300", 704_800_000_000_000),
+    ("kalos", "Chaos"): (285, "SAC 330", 3_420_000_000_000_000),
+    ("kalos", "Extreme"): (285, "SAC 440", 14_408_700_000_000_000),
+    ("first adversary", "Easy"): (270, "SAC 220", 386_500_000_000_000),
+    ("first adversary", "Normal"): (280, "SAC 320", 1_115_200_000_000_000),
+    ("first adversary", "Hard"): (285, "SAC 340", 7_177_900_000_000_000),
+    ("first adversary", "Extreme"): (290, "SAC 460", 22_753_200_000_000_000),
+    ("kaling", "Easy"): (275, "SAC 230", 531_085_000_000_000),
+    ("kaling", "Normal"): (285, "SAC 330", 2_254_100_000_000_000),
+    ("kaling", "Hard"): (285, "SAC 350", 6_873_300_000_000_000),
+    ("kaling", "Extreme"): (285, "SAC 480", 31_915_400_000_000_000),
+    ("malefic star", "Normal"): (280, "SAC 400", 2_235_840_000_000_000),
+    ("malefic star", "Hard"): (280, "SAC 550", 10_023_200_000_000_000),
+    ("limbo", "Normal"): (285, "SAC 500", 4_359_000_000_000_000),
+    ("limbo", "Hard"): (285, "SAC 500", 8_391_000_000_000_000),
+    ("baldrix", "Normal"): (290, "SAC 700", 5_621_800_000_000_000),
+    ("baldrix", "Hard"): (290, "SAC 700", 12_629_700_000_000_000),
+    ("jupiter", "Normal"): (295, "SAC 810", 6_980_800_000_000_000),
+    ("jupiter", "Hard"): (295, "SAC 810", 32_000_000_000_000_000),
+    ("bellona", "Easy"): (280, "SAC 400", 779_000_000_000_000),
+    ("bellona", "Normal"): (280, "SAC 450", 4_122_000_000_000_000),
+    ("bellona", "Hard"): (280, "SAC 550", 13_716_000_000_000_000),
+}
+
+
+def _fmt_hp(n):
+    for size, unit in ((1e15, "Q"), (1e12, "T"), (1e9, "B"), (1e6, "M")):
+        if n >= size:
+            return f"{n / size:.2f}".rstrip("0").rstrip(".") + unit
+    return f"{n:,}"
 
 # Items whose loot icon has only a 2-way left-click toggle instead of the normal
 # 3-way state cycle: click once to stamp the mapped overlay icon on top (e.g. the
@@ -1347,6 +1418,7 @@ class BossTrackerApp(QMainWindow):
         self.build_all_tasks_page()
         self.build_item_results_page()
         self.build_pitched_items_page()
+        self.build_boss_info_page()  # stack index 7 — must stay right before the scanner (8)
         if ENABLE_ITEM_SCANNER:
             self.build_item_scanner_page()
 
@@ -1836,13 +1908,17 @@ class BossTrackerApp(QMainWindow):
         self.tab_pitched_items.setStyleSheet(btn_style)
         self.tab_pitched_items.setCheckable(True)
 
+        self.tab_boss_info = QPushButton("Boss Info")
+        self.tab_boss_info.setStyleSheet(btn_style)
+        self.tab_boss_info.setCheckable(True)
+
         self.tab_item_scanner = QPushButton("Item Scanner")
         self.tab_item_scanner.setStyleSheet(btn_style)
         self.tab_item_scanner.setCheckable(True)
 
         self._tab_buttons = {
             0: self.tab_tracker, 2: self.tab_stats, 3: self.tab_version_history, 4: self.tab_all_tasks,
-            5: self.tab_item_results, 6: self.tab_pitched_items, 7: self.tab_item_scanner,
+            5: self.tab_item_results, 6: self.tab_pitched_items, 7: self.tab_boss_info, 8: self.tab_item_scanner,
         }
         for idx, btn in self._tab_buttons.items():
             btn.clicked.connect(lambda _checked, i=idx: self.switch_global_tab(i))
@@ -1852,6 +1928,7 @@ class BossTrackerApp(QMainWindow):
         menu_hbox.addWidget(self.tab_all_tasks)
         menu_hbox.addWidget(self.tab_item_results)
         menu_hbox.addWidget(self.tab_pitched_items)
+        menu_hbox.addWidget(self.tab_boss_info)
         if ENABLE_ITEM_SCANNER:
             menu_hbox.addWidget(self.tab_item_scanner)
         menu_hbox.addWidget(self.tab_version_history)
@@ -1924,6 +2001,7 @@ class BossTrackerApp(QMainWindow):
         refresh = {
             2: self.update_statistics_charts, 4: self.update_all_tasks_page,
             5: self.update_item_results_page, 6: self.update_pitched_items_page,
+            7: self.update_boss_info_page,
         }.get(stack_idx)
         if refresh:
             refresh()
@@ -2643,6 +2721,10 @@ class BossTrackerApp(QMainWindow):
         layout.addWidget(title)
 
         versions = [
+            ("v1.38", "2026-12-17", [
+                "New 'Boss Info' tab: a card for every boss in the app (most valuable first) showing, per difficulty, the boss level, required Arcane / Sacred power, total HP, 5% of that HP, the 1-person crystal price and the tracked drops (picture + name). The search box at the top filters by boss name or drop name (e.g. 'ring box').",
+                "Stats come from the MapleStory Wiki; many HP values are the wiki's estimates. Hover HP / 5% HP / Crystal for the exact number.",
+            ]),
             ("v1.37", "2026-12-17", [
                 "New boss: Bellona (Easy / Normal / Hard, weekly, one shared clear). Reboot crystals: Easy 1.165B, Normal 1.73B, Hard 4.435B.",
                 "Bellona drops: Normal — Grindstone of Life; Hard — Grindstone of Faith, Eternal Armor Box (Limbo), Life Boss Ring Box and the new Brilliant eye accessory Sanguinary Spirit (also added to the Brilliant category and the Star Force tracker).",
@@ -6627,6 +6709,134 @@ class BossTrackerApp(QMainWindow):
         root.addWidget(sc)
 
         self.view_stack.addWidget(page)
+
+    def build_boss_info_page(self):
+        page = QWidget()
+        page.setStyleSheet("background-color: #121212;")
+        root = QVBoxLayout(page)
+        root.setContentsMargins(0, 0, 0, 0)
+        bar = QWidget()
+        bar.setStyleSheet("background-color: #1a1a1a; border-bottom: 1px solid #2a2a2a;")
+        bl = QHBoxLayout(bar)
+        bl.setContentsMargins(24, 8, 24, 8)
+        self.boss_info_search = QLineEdit()
+        self.boss_info_search.setPlaceholderText("🔍 Search boss or drop…")
+        self.boss_info_search.setClearButtonEnabled(True)
+        self.boss_info_search.setFixedWidth(260)
+        self.boss_info_search.setStyleSheet(
+            "QLineEdit { background-color: #222222; color: #e0e0e0; border: 1px solid #3a3a3a;"
+            " border-radius: 4px; padding: 4px 8px; font-size: 13px; }"
+            "QLineEdit:focus { border: 1px solid #e67e22; }")
+        self.boss_info_search.textChanged.connect(lambda _t: self.update_boss_info_page())
+        bl.addWidget(self.boss_info_search)
+        bl.addStretch()
+        root.addWidget(bar)
+        sc = QScrollArea()
+        sc.setWidgetResizable(True)
+        sc.setStyleSheet("background: transparent; border: none;")
+        cont = QWidget()
+        cont.setStyleSheet("background-color: #121212;")
+        self.boss_info_layout = QVBoxLayout(cont)
+        self.boss_info_layout.setContentsMargins(24, 18, 24, 24)
+        self.boss_info_layout.setSpacing(12)
+        self.boss_info_layout.setAlignment(Qt.AlignmentFlag.AlignTop)
+        sc.setWidget(cont)
+        root.addWidget(sc)
+        self.view_stack.addWidget(page)
+
+    def update_boss_info_page(self):
+        """One card per boss (most valuable first): difficulties, solo crystal meso and drops.
+        Rebuilt on every visit because custom items can change BOSS_DROPS."""
+        lay = self.boss_info_layout
+        while lay.count():
+            w = lay.takeAt(0).widget()
+            if w:
+                w.deleteLater()
+        title = QLabel("Boss Info")
+        title.setStyleSheet("color: #e67e22; font-size: 22px; font-weight: bold;")
+        lay.addWidget(title)
+        note = QLabel("Crystal prices are for 1 person — they're split by party size.")
+        note.setStyleSheet("color: #777777; font-size: 11px; padding-bottom: 4px;")
+        lay.addWidget(note)
+
+        txt = "background: transparent; border: none;"
+        query = self.boss_info_search.text().strip().lower()
+        for path, key, display in sorted(_boss_files(), key=lambda b: -_boss_worth(b[1])):
+            tiers = BOSS_DIFFICULTY_MAP.get(key)
+            if not tiers:
+                continue
+            drop_names = {i.lower() for d in tiers for i in BOSS_DROPS.get((key, d), [])}
+            if query and query not in display.lower() and not any(query in n for n in drop_names):
+                continue
+            card = QFrame()
+            card.setStyleSheet("QFrame { background-color: #1a1a1a; border: 1px solid #252525; border-radius: 6px; }")
+            cl = QVBoxLayout(card)
+            cl.setContentsMargins(12, 10, 12, 10)
+
+            head = QHBoxLayout()
+            icon = QLabel()
+            icon.setPixmap(_scaled_pixmap(path, 44))
+            icon.setStyleSheet(txt)
+            head.addWidget(icon)
+            name = QLabel(display)
+            name.setStyleSheet(f"color: #ffffff; font-size: 16px; font-weight: bold; {txt}")
+            head.addWidget(name)
+            monthly = key in MONTHLY_BOSSES
+            tag = QLabel("Monthly" if monthly else "Weekly")
+            tag.setStyleSheet(f"color: {'#bf55ec' if monthly else '#3498db'}; font-size: 11px; font-weight: bold;"
+                              f" padding: 1px 6px; border: 1px solid {'#bf55ec' if monthly else '#3498db'}; border-radius: 3px;")
+            head.addWidget(tag, alignment=Qt.AlignmentFlag.AlignVCenter)
+            head.addStretch()
+            cl.addLayout(head)
+
+            grid = QGridLayout()
+            grid.setHorizontalSpacing(18)
+            grid.setVerticalSpacing(6)
+            for col, h in enumerate(("Difficulty", "Level", "Force", "HP", "5% HP", "Crystal", "Drops")):
+                hl = QLabel(h)
+                hl.setStyleSheet(f"color: #666666; font-size: 10px; font-weight: bold; {txt}")
+                grid.addWidget(hl, 0, col)
+
+            def cell(text, color, row, col, tip=None):
+                lbl = QLabel(text)
+                lbl.setStyleSheet(f"color: {color}; font-weight: bold; font-size: 12px; {txt}")
+                if tip:
+                    lbl.setToolTip(tip)
+                grid.addWidget(lbl, row, col)
+
+            for row, (diff, meso) in enumerate(tiers.items(), start=1):
+                level, force, hp = BOSS_STATS.get((key, diff), (None, None, None))
+                cell(diff, "#e67e22", row, 0)
+                cell(str(level) if level else "?", "#e0e0e0", row, 1)
+                cell(force or "?", "#3498db" if force and force.startswith("ARC") else "#bf55ec"
+                     if force and force.startswith("SAC") else "#888888", row, 2,
+                     "ARC = Arcane Power, SAC = Sacred Power (two numbers = phase 1 / phase 2)")
+                cell(_fmt_hp(hp) if hp else "?", "#e74c3c", row, 3, f"{hp:,} HP (all phases)" if hp else None)
+                cell(_fmt_hp(hp // 20) if hp else "?", "#ff8a80", row, 4, f"{hp // 20:,}" if hp else None)
+                cell(_fmt_meso_short(meso), "#f0c040", row, 5, f"{meso:,} meso (1 person)")
+                drops = QHBoxLayout()
+                drops.setSpacing(10)
+                items = BOSS_DROPS.get((key, diff), [])
+                for item in items:
+                    ip = os.path.join(ITEMS_ASSETS_DIR, f"{item}.png")
+                    if os.path.exists(ip):
+                        il = QLabel()
+                        il.setPixmap(_scaled_pixmap(ip, 22))
+                        il.setStyleSheet(txt)
+                        drops.addWidget(il)
+                    nl = QLabel(item)
+                    nl.setToolTip(_item_category(item))
+                    nl.setStyleSheet(f"color: #cccccc; font-size: 11px; {txt}")
+                    drops.addWidget(nl)
+                if not items:
+                    none = QLabel("no tracked drops")
+                    none.setStyleSheet(f"color: #555555; font-size: 11px; {txt}")
+                    drops.addWidget(none)
+                drops.addStretch()
+                grid.addLayout(drops, row, 6)
+            grid.setColumnStretch(6, 1)
+            cl.addLayout(grid)
+            lay.addWidget(card)
 
     def build_item_scanner_page(self):
         page = QWidget()
