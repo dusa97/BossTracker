@@ -1,0 +1,22 @@
+# Posts each published GitHub release's notes to Discord.
+# Needs the repo secret DISCORD_WEBHOOK (Discord: channel → Edit → Integrations → Webhooks → Copy URL).
+name: Discord release post
+
+on:
+  release:
+    types: [published]
+
+jobs:
+  post:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Send release notes to Discord
+        env:
+          WEBHOOK: ${{ secrets.DISCORD_WEBHOOK }}
+          TAG: ${{ github.event.release.tag_name }}
+          URL: ${{ github.event.release.html_url }}
+          BODY: ${{ github.event.release.body }}
+        run: |
+          jq -n --arg t "BossTracker $TAG" --arg u "$URL" --arg d "${BODY:0:4000}" \
+            '{username: "BossTracker", embeds: [{title: $t, url: $u, description: $d, color: 15105570}]}' \
+          | curl -fsS -H "Content-Type: application/json" -d @- "$WEBHOOK"
