@@ -39,7 +39,7 @@ _BM_PATH = os.path.join(BOSS_ASSETS_DIR, "BlackMage.png")
 _SEREN_PATH = os.path.join(BOSS_ASSETS_DIR, "Seren.png")
 SEREN_AUTO_COMPLETE_MAX_PARTY = 1  # Complete All / Mark Done only tick Seren off for parties this size or smaller
 NUM_WEEKS_TO_SHOW = 4
-APP_VERSION = "v1.36"
+APP_VERSION = "v1.37"
 
 # Item Scanner (F9 tooltip capture/OCR) is built but hidden from the UI for now — flip to True
 # to bring back the tab and the F9 global hotkey. Nothing else needs to change.
@@ -76,6 +76,7 @@ BOSS_DIFFICULTY_MAP = {
     "guardian angel slime": {"Normal": 231_673_500, "Chaos": 654_578_125},
     "malefic star": {"Normal": 1_452_000_000, "Hard": 3_990_000_000},
     "jupiter":   {"Normal": 2_965_000_000, "Hard": 5_953_000_000},
+    "bellona":   {"Easy":   1_165_000_000, "Normal": 1_730_000_000, "Hard":   4_435_000_000},
 }
 
 MONTHLY_BOSSES = {"blackmage"}
@@ -100,7 +101,7 @@ ITEM_CATEGORIES = [
     }),
     ("Brilliant", "#3498db", {
         "blissful nightmare", "whisper of the source", "oath of death", "immortal legacy",
-        "original sin of pride",
+        "original sin of pride", "sanguinary spirit",
     }),
     # Filled in from the user's own saved items — see BossTrackerApp._apply_custom_items.
     ("Custom", "#2ecc71", set()),
@@ -129,6 +130,7 @@ PITCHED_ITEMS = [
     ("Oath of Death", "Oath of Death.png"),
     ("Immortal Legacy", "Immortal Legacy.png"),
     ("Original Sin of Pride", "Original Sin of Pride.png"),
+    ("Sanguinary Spirit", "Sanguinary Spirit.png"),
     ("DayBreak", "DayBreak.png"),
     ("Slime Ring", "Slime Ring.png"),
     ("Eternal Hat", "Eternal Hat.png"),
@@ -179,6 +181,8 @@ BOSS_DROPS = {
     ("malefic star", "Hard"):       ["Grindstone of Faith", "Eternal Armor Box (Kalos)", "Life Boss Ring Box", "Blissful Nightmare"],
     ("jupiter", "Normal"):          ["Grindstone of Faith", "Life Boss Ring Box"],
     ("jupiter", "Hard"):            ["Grindstone of Faith", "Eternal Armor Box (Limbo)", "Life Boss Ring Box", "Original Sin of Pride"],
+    ("bellona", "Normal"):          ["Grindstone of Life"],
+    ("bellona", "Hard"):            ["Grindstone of Faith", "Eternal Armor Box (Limbo)", "Life Boss Ring Box", "Sanguinary Spirit"],
 }
 
 # Pristine copy of the built-in drop table. Custom items are merged on top of this each
@@ -2639,6 +2643,10 @@ class BossTrackerApp(QMainWindow):
         layout.addWidget(title)
 
         versions = [
+            ("v1.37", "2026-12-17", [
+                "New boss: Bellona (Easy / Normal / Hard, weekly, one shared clear). Reboot crystals: Easy 1.165B, Normal 1.73B, Hard 4.435B.",
+                "Bellona drops: Normal — Grindstone of Life; Hard — Grindstone of Faith, Eternal Armor Box (Limbo), Life Boss Ring Box and the new Brilliant eye accessory Sanguinary Spirit (also added to the Brilliant category and the Star Force tracker).",
+            ]),
             ("v1.36", "2026-11-21", [
                 "Normal Jupiter can now drop Life Boss Ring Box (already on Hard Jupiter), so it counts in drop rates, statistics and Drop Search.",
             ]),
