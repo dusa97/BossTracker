@@ -39,7 +39,7 @@ _BM_PATH = os.path.join(BOSS_ASSETS_DIR, "BlackMage.png")
 _SEREN_PATH = os.path.join(BOSS_ASSETS_DIR, "Seren.png")
 SEREN_AUTO_COMPLETE_MAX_PARTY = 1  # Complete All / Mark Done only tick Seren off for parties this size or smaller
 NUM_WEEKS_TO_SHOW = 4
-APP_VERSION = "v1.39"
+APP_VERSION = "v1.40"
 
 # Item Scanner (F9 tooltip capture/OCR) is built but hidden from the UI for now — flip to True
 # to bring back the tab and the F9 global hotkey. Nothing else needs to change.
@@ -2731,6 +2731,10 @@ class BossTrackerApp(QMainWindow):
         layout.addWidget(title)
 
         versions = [
+            ("v1.40", "2026-12-17", [
+                "New boss pictures: every boss now uses its official MapleStory guide portrait, all the same size and style (no more blurry crops or tiny full-body sprites).",
+                "Original Sin of Pride icon replaced with a clean version.",
+            ]),
             ("v1.39", "2026-12-17", [
                 "Boss Info has a new 'Max Force' column: the Arcane / Sacred power needed for the damage cap. Arcane bosses: 1.5× the required ARC deals 1.5× damage. Sacred bosses: required SAC + 50 deals 1.25× damage. Two-phase bosses (e.g. Seren) show it per phase.",
             ]),
