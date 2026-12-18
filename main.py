@@ -10,6 +10,8 @@ import re
 import subprocess
 import sys
 import tempfile
+import urllib.request
+import zipfile
 from datetime import date, datetime, timedelta
 import numpy as np
 from PIL import Image, ImageEnhance
@@ -23,7 +25,7 @@ from PyQt6.QtWidgets import (
     QGridLayout, QLabel, QScrollArea, QFrame, QPushButton, QInputDialog,
     QStackedWidget, QTableWidget, QTableWidgetItem, QHeaderView, QCalendarWidget,
     QDialog, QDialogButtonBox, QMessageBox, QTabWidget, QListWidget, QCheckBox,
-    QComboBox, QSpinBox, QLineEdit, QFileDialog, QPlainTextEdit
+    QComboBox, QSpinBox, QLineEdit, QFileDialog, QPlainTextEdit, QProgressDialog
 )
 
 if getattr(sys, 'frozen', False):
@@ -39,7 +41,38 @@ _BM_PATH = os.path.join(BOSS_ASSETS_DIR, "BlackMage.png")
 _SEREN_PATH = os.path.join(BOSS_ASSETS_DIR, "Seren.png")
 SEREN_AUTO_COMPLETE_MAX_PARTY = 1  # Complete All / Mark Done only tick Seren off for parties this size or smaller
 NUM_WEEKS_TO_SHOW = 4
-APP_VERSION = "v1.40"
+APP_VERSION = "v1.41"
+GITHUB_REPO = "dusa97/BossTracker"
+_ASSET_DIRS = ("assets", "boss", "sources")
+
+
+def _version_tuple(v):
+    return tuple(int(n) for n in re.findall(r"\d+", v or ""))
+
+
+def _install_mode():
+    """'source' (python main.py), 'folder' (unzipped BossTracker.zip) or 'exe' (single-file exe)."""
+    if not getattr(sys, 'frozen', False):
+        return "source"
+    return "folder" if os.path.isdir(os.path.join(_BASE_DIR, "_internal")) else "exe"
+
+
+def _updater_script(work, target_dir, exe_path, new_exe=None, src_root=None, dirs=()):
+    """Batch file run after the app exits: swap in the new files, relaunch, delete the temp dir.
+    new_exe: single-file exe to copy over exe_path (retried until the old one is unlocked).
+    src_root/dirs: folders from the extracted zip to copy over target_dir ('.' = everything).
+    Never deletes anything in target_dir, so boss_tracker_data.json and extra images stay."""
+    lines = ["@echo off", "chcp 65001 >nul"]
+    if new_exe:
+        lines += ["set n=0", ":retry", f'copy /y "{new_exe}" "{exe_path}" >nul 2>&1 && goto copied',
+                  "set /a n+=1", "if %n% geq 60 goto launch", "timeout /t 1 /nobreak >nul", "goto retry",
+                  ":copied"]
+    for d in dirs:
+        src = src_root if d == "." else os.path.join(src_root, d)
+        dst = target_dir if d == "." else os.path.join(target_dir, d)
+        lines.append(f'robocopy "{src}" "{dst}" /E /R:60 /W:1 /NFL /NDL /NJH /NJS /NP >nul')
+    lines += [":launch", f'start "" "{exe_path}"', f'(goto) 2>nul & rmdir /s /q "{work}"']
+    return "\r\n".join(lines) + "\r\n"
 
 # Item Scanner (F9 tooltip capture/OCR) is built but hidden from the UI for now — flip to True
 # to bring back the tab and the F9 global hotkey. Nothing else needs to change.
@@ -1450,6 +1483,99 @@ class BossTrackerApp(QMainWindow):
             listener.stop()
         super().closeEvent(event)
 
+    def check_for_updates(self):
+        title = "Check for updates"
+        try:
+            req = urllib.request.Request(
+                f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest",
+                headers={"User-Agent": "BossTracker", "Accept": "application/vnd.github+json"})
+            with urllib.request.urlopen(req, timeout=15) as r:
+                rel = json.load(r)
+        except Exception as e:
+            QMessageBox.warning(self, title, f"Couldn't reach GitHub:\n{e}")
+            return
+        latest = rel.get("tag_name", "")
+        if _version_tuple(latest) <= _version_tuple(APP_VERSION):
+            QMessageBox.information(self, title, f"You're on the newest version ({APP_VERSION}).")
+            return
+        notes = (rel.get("body") or "").strip()[:1500]
+        if QMessageBox.question(
+                self, title,
+                f"{latest} is out (you have {APP_VERSION}).\n\n{notes}\n\n"
+                "Download and install it now? BossTracker will close and reopen.\n"
+                "Your saved data is kept.") != QMessageBox.StandardButton.Yes:
+            return
+
+        mode = _install_mode()
+        if mode == "source":
+            QMessageBox.information(self, title, "You're running from source. Use git pull to update.")
+            return
+        if not os.access(_BASE_DIR, os.W_OK):
+            QMessageBox.warning(self, title, f"Can't write to {_BASE_DIR}.\nDownload the update from GitHub manually.")
+            return
+        urls = {a["name"]: a["browser_download_url"] for a in rel.get("assets", [])}
+        exe_path = sys.executable
+        work = tempfile.mkdtemp(prefix="BossTrackerUpdate_")
+        # exe users who keep image folders next to the exe also get those refreshed from the zip
+        asset_dirs = [d for d in _ASSET_DIRS if os.path.isdir(os.path.join(_BASE_DIR, d))]
+        need_zip = mode == "folder" or bool(asset_dirs)
+        try:
+            new_exe = None
+            if mode == "exe":
+                new_exe = os.path.join(work, "BossTracker.exe")
+                if not self._download_file(urls["BossTracker.exe"], new_exe, f"Downloading {latest}…"):
+                    return
+            src_root, dirs = None, ()
+            if need_zip:
+                zpath = os.path.join(work, "BossTracker.zip")
+                if not self._download_file(urls["BossTracker.zip"], zpath, f"Downloading {latest} files…"):
+                    return
+                ex = os.path.join(work, "x")
+                with zipfile.ZipFile(zpath) as z:
+                    if mode == "folder":
+                        z.extractall(ex)
+                    else:
+                        z.extractall(ex, [n for n in z.namelist()
+                                          if n.split("/")[1:2] and n.split("/")[1] in asset_dirs])
+                src_root = os.path.join(ex, "BossTracker")
+                dirs = (".",) if mode == "folder" else asset_dirs
+            bat = os.path.join(work, "update.bat")
+            with open(bat, "w", encoding="utf-8") as f:
+                f.write(_updater_script(work, _BASE_DIR, exe_path, new_exe, src_root, dirs))
+        except Exception as e:
+            QMessageBox.warning(self, title, f"Update failed:\n{e}")
+            return
+
+        # Drop PyInstaller's runtime vars so the relaunched exe starts clean.
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("_MEI", "_PYI"))}
+        env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
+        subprocess.Popen(["cmd", "/c", bat], env=env, close_fds=True,
+                         creationflags=subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP)
+        self.save_data()
+        QApplication.quit()
+
+    def _download_file(self, url, dest, label):
+        dlg = QProgressDialog(label, "Cancel", 0, 100, self)
+        dlg.setWindowTitle("Updating BossTracker")
+        dlg.setWindowModality(Qt.WindowModality.WindowModal)
+        dlg.setMinimumDuration(0)
+        dlg.show()
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "BossTracker"})
+            with urllib.request.urlopen(req, timeout=30) as r, open(dest, "wb") as f:
+                total, got = int(r.headers.get("Content-Length") or 0), 0
+                while chunk := r.read(256 * 1024):
+                    f.write(chunk)
+                    got += len(chunk)
+                    if total:
+                        dlg.setValue(int(got * 100 / total))
+                    QApplication.processEvents()
+                    if dlg.wasCanceled():
+                        return False
+        finally:
+            dlg.close()
+        return True
+
     def _active_bosses(self, cid, wkey, include_monthly=False):
         """[(path, key, display_name, state, inherited)] for every boss live on this week."""
         out = []
@@ -1973,6 +2099,13 @@ class BossTrackerApp(QMainWindow):
         ver_lbl = QLabel(APP_VERSION)
         ver_lbl.setStyleSheet("color: #444444; font-size: 10px; font-weight: bold; padding: 2px 6px;")
         menu_hbox.addWidget(ver_lbl)
+
+        btn_update = QPushButton("⟳ Check for updates")
+        btn_update.setStyleSheet(
+            "QPushButton { background-color: #2a2a2a; color: #aaaaaa; border: 1px solid #3a3a3a; border-radius: 3px; font-size: 11px; padding: 3px 8px; }"
+            "QPushButton:hover { background-color: #3a3a3a; color: white; }")
+        btn_update.clicked.connect(self.check_for_updates)
+        menu_hbox.addWidget(btn_update)
 
         central_container = QWidget()
         self.setCentralWidget(central_container)
@@ -2731,6 +2864,10 @@ class BossTrackerApp(QMainWindow):
         layout.addWidget(title)
 
         versions = [
+            ("v1.41", "2026-12-18", [
+                "New '⟳ Check for updates' button (top right): compares your version with the latest GitHub release and, if there's a newer one, downloads it, closes BossTracker, swaps in the new files and reopens it. Works for both the single exe and the unzipped folder; your saved data is never touched.",
+                "Black Mage icon is back to the old one.",
+            ]),
             ("v1.40", "2026-12-17", [
                 "New boss pictures: every boss now uses its official MapleStory guide portrait, all the same size and style (no more blurry crops or tiny full-body sprites).",
                 "Original Sin of Pride icon replaced with a clean version.",
