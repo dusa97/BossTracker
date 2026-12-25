@@ -41,13 +41,34 @@ _BM_PATH = os.path.join(BOSS_ASSETS_DIR, "BlackMage.png")
 _SEREN_PATH = os.path.join(BOSS_ASSETS_DIR, "Seren.png")
 SEREN_AUTO_COMPLETE_MAX_PARTY = 1  # Complete All / Mark Done only tick Seren off for parties this size or smaller
 NUM_WEEKS_TO_SHOW = 4
-APP_VERSION = "v1.41"
+APP_VERSION = "v1.42"
 GITHUB_REPO = "dusa97/BossTracker"
 _ASSET_DIRS = ("assets", "boss", "sources")
 
 
 def _version_tuple(v):
     return tuple(int(n) for n in re.findall(r"\d+", v or ""))
+
+
+def _fetch_latest_release():
+    req = urllib.request.Request(
+        f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest",
+        headers={"User-Agent": "BossTracker", "Accept": "application/vnd.github+json"})
+    with urllib.request.urlopen(req, timeout=15) as r:
+        return json.load(r)
+
+
+class _UpdateCheckThread(QThread):
+    """Launch-time check off the UI thread; emits the release only if it's newer. Offline = silent."""
+    found = pyqtSignal(dict)
+
+    def run(self):
+        try:
+            rel = _fetch_latest_release()
+        except Exception:
+            return
+        if _version_tuple(rel.get("tag_name", "")) > _version_tuple(APP_VERSION):
+            self.found.emit(rel)
 
 
 def _install_mode():
@@ -1472,6 +1493,11 @@ class BossTrackerApp(QMainWindow):
             self._auto_populate_new_week()
         self.update_overview_calendar()
 
+        if _install_mode() != "source":
+            self._update_thread = _UpdateCheckThread(self)
+            self._update_thread.found.connect(self.check_for_updates)
+            self._update_thread.start()
+
         if ENABLE_ITEM_SCANNER:
             self._scan_hotkey_listener = _GlobalHotkeyListener()
             self._scan_hotkey_listener.triggered.connect(self._start_item_scan)
@@ -1483,17 +1509,15 @@ class BossTrackerApp(QMainWindow):
             listener.stop()
         super().closeEvent(event)
 
-    def check_for_updates(self):
+    def check_for_updates(self, rel=None):
+        """Button: fetch and compare. Launch check: called with an already-fetched newer release."""
         title = "Check for updates"
-        try:
-            req = urllib.request.Request(
-                f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest",
-                headers={"User-Agent": "BossTracker", "Accept": "application/vnd.github+json"})
-            with urllib.request.urlopen(req, timeout=15) as r:
-                rel = json.load(r)
-        except Exception as e:
-            QMessageBox.warning(self, title, f"Couldn't reach GitHub:\n{e}")
-            return
+        if not isinstance(rel, dict):
+            try:
+                rel = _fetch_latest_release()
+            except Exception as e:
+                QMessageBox.warning(self, title, f"Couldn't reach GitHub:\n{e}")
+                return
         latest = rel.get("tag_name", "")
         if _version_tuple(latest) <= _version_tuple(APP_VERSION):
             QMessageBox.information(self, title, f"You're on the newest version ({APP_VERSION}).")
@@ -2615,7 +2639,7 @@ class BossTrackerApp(QMainWindow):
         meso_content = QWidget()
         meso_content.setStyleSheet("background-color: #121212;")
         meso_layout = QVBoxLayout(meso_content)
-        meso_layout.setContentsMargins(20, 15, 20, 20)
+        meso_layout.setContentsMargins(20, 15, 120, 20)  # empty right strip: wheel there scrolls the page, not a table
         meso_layout.setSpacing(20)
 
         lbl_weekly = QLabel("Weekly Crystal Meso — All Characters (Last 8 Weeks)")
@@ -2633,6 +2657,7 @@ class BossTrackerApp(QMainWindow):
         self.stats_weekly_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self.stats_weekly_table.setFixedHeight(220)
         self.stats_weekly_table.setStyleSheet(table_style)
+        self._add_table_search(meso_layout, self.stats_weekly_table)
         meso_layout.addWidget(self.stats_weekly_table)
 
         lbl_monthly = QLabel("Monthly Crystal Meso — All Characters (Last 6 Months)")
@@ -2650,6 +2675,7 @@ class BossTrackerApp(QMainWindow):
         self.stats_monthly_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self.stats_monthly_table.setFixedHeight(180)
         self.stats_monthly_table.setStyleSheet(table_style)
+        self._add_table_search(meso_layout, self.stats_monthly_table)
         meso_layout.addWidget(self.stats_monthly_table)
 
         lbl_bm_monthly = QLabel("Monthly Black Mage Meso — All Characters (Last 6 Months)")
@@ -2666,6 +2692,7 @@ class BossTrackerApp(QMainWindow):
         self.stats_bm_monthly_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self.stats_bm_monthly_table.setFixedHeight(180)
         self.stats_bm_monthly_table.setStyleSheet(table_style)
+        self._add_table_search(meso_layout, self.stats_bm_monthly_table)
         meso_layout.addWidget(self.stats_bm_monthly_table)
 
         meso_scroll.setWidget(meso_content)
@@ -2678,7 +2705,7 @@ class BossTrackerApp(QMainWindow):
         clears_content = QWidget()
         clears_content.setStyleSheet("background-color: #121212;")
         clears_layout = QVBoxLayout(clears_content)
-        clears_layout.setContentsMargins(20, 15, 20, 20)
+        clears_layout.setContentsMargins(20, 15, 120, 20)  # empty right strip: wheel there scrolls the page, not a table
         clears_layout.setSpacing(20)
 
         lbl_totals = QLabel("Total Boss Clears — All Characters")
@@ -2692,8 +2719,10 @@ class BossTrackerApp(QMainWindow):
         self.stats_boss_totals_table.verticalHeader().setVisible(False)
         self.stats_boss_totals_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self.stats_boss_totals_table.setStyleSheet(table_style)
+        self.stats_boss_totals_table.setMinimumHeight(480)
         self.stats_boss_totals_table.setSortingEnabled(True)
         self.stats_boss_totals_table.horizontalHeader().setSectionsClickable(True)
+        self._add_table_search(clears_layout, self.stats_boss_totals_table)
         clears_layout.addWidget(self.stats_boss_totals_table)
 
         lbl_rates = QLabel("Item Drop Rates — All Characters")
@@ -2710,8 +2739,10 @@ class BossTrackerApp(QMainWindow):
         self.stats_drop_rates_table.verticalHeader().setVisible(False)
         self.stats_drop_rates_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self.stats_drop_rates_table.setStyleSheet(table_style)
+        self.stats_drop_rates_table.setMinimumHeight(480)
         self.stats_drop_rates_table.setSortingEnabled(True)
         self.stats_drop_rates_table.horizontalHeader().setSectionsClickable(True)
+        self._add_table_search(clears_layout, self.stats_drop_rates_table)
         clears_layout.addWidget(self.stats_drop_rates_table)
         for _cb in self.stats_drop_cat_cbs.values():
             _cb.stateChanged.connect(lambda _: self._apply_drop_filter(self.stats_drop_rates_table, self.stats_drop_cat_cbs))
@@ -2728,6 +2759,8 @@ class BossTrackerApp(QMainWindow):
         self.stats_grindstone_table.verticalHeader().setVisible(False)
         self.stats_grindstone_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self.stats_grindstone_table.setStyleSheet(table_style)
+        self.stats_grindstone_table.setMinimumHeight(360)
+        self._add_table_search(clears_layout, self.stats_grindstone_table)
         clears_layout.addWidget(self.stats_grindstone_table)
 
         clears_scroll.setWidget(clears_content)
@@ -2737,7 +2770,7 @@ class BossTrackerApp(QMainWindow):
         dr_content = QWidget()
         dr_content.setStyleSheet("background-color: #121212;")
         dr_layout = QVBoxLayout(dr_content)
-        dr_layout.setContentsMargins(20, 15, 20, 20)
+        dr_layout.setContentsMargins(20, 15, 120, 20)  # empty right strip: wheel there scrolls the page, not a table
         dr_layout.setSpacing(12)
         lbl_dr = QLabel("Item Drop Rates by Character Drop Rate % (brackets of 20)")
         lbl_dr.setStyleSheet("color: #e67e22; font-size: 15px; font-weight: bold;")
@@ -2765,6 +2798,7 @@ class BossTrackerApp(QMainWindow):
         self.dr_brackets_table.setStyleSheet(table_style)
         self.dr_brackets_table.horizontalHeader().setSectionsClickable(True)
         self.dr_brackets_table.setMinimumHeight(420)
+        self._add_table_search(dr_layout, self.dr_brackets_table)
         dr_layout.addWidget(self.dr_brackets_table, stretch=1)
 
         self.dr_overall_title = QLabel("Overall Luck by Drop Rate")
@@ -2786,6 +2820,7 @@ class BossTrackerApp(QMainWindow):
         self.dr_overall_table.verticalHeader().setVisible(False)
         self.dr_overall_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self.dr_overall_table.setStyleSheet(table_style)
+        self._add_table_search(dr_layout, self.dr_overall_table)
         dr_layout.addWidget(self.dr_overall_table)
 
         lbl_item_cmp = QLabel("Compare a Specific Drop")
@@ -2826,6 +2861,7 @@ class BossTrackerApp(QMainWindow):
         self.dr_item_table.verticalHeader().setVisible(False)
         self.dr_item_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self.dr_item_table.setStyleSheet(table_style)
+        self._add_table_search(dr_layout, self.dr_item_table)
         dr_layout.addWidget(self.dr_item_table)
 
         def _on_dr_filter(_):
@@ -2864,6 +2900,12 @@ class BossTrackerApp(QMainWindow):
         layout.addWidget(title)
 
         versions = [
+            ("v1.42", "2026-12-25", [
+                "Statistics: every table now has its own search box. Type a boss, item, character, week or month to show only the matching rows. It works together with the Pitched / Dawn / Brilliant / Others checkboxes.",
+                "Boss Clears tables are taller again, so you see about 15 rows at once instead of 3.",
+                "Statistics tables leave an empty strip on the right: scroll with the mouse there to move the page without scrolling a table.",
+                "BossTracker now checks for updates when it opens. If a newer version is out, it asks whether to install it; otherwise you see nothing.",
+            ]),
             ("v1.41", "2026-12-18", [
                 "New '⟳ Check for updates' button (top right): compares your version with the latest GitHub release and, if there's a newer one, downloads it, closes BossTracker, swaps in the new files and reopens it. Works for both the single exe and the unzipped folder; your saved data is never touched.",
                 "Black Mage icon is back to the old one.",
@@ -3646,11 +3688,36 @@ class BossTrackerApp(QMainWindow):
         return container, cbs
 
     def _apply_drop_filter(self, table, cat_cbs):
-        visible = {cat for cat, cb in cat_cbs.items() if cb.isChecked()}
+        table._cat_cbs = cat_cbs
+        self._filter_table(table)
+
+    def _filter_table(self, table):
+        """Hide rows that fail the table's category checkboxes or don't match its search box."""
+        cats = getattr(table, "_cat_cbs", None)
+        visible = {cat for cat, cb in cats.items() if cb.isChecked()} if cats else None
+        box = getattr(table, "_search_box", None)
+        q = box.text().strip().lower() if box else ""
         for r in range(table.rowCount()):
-            item = table.item(r, 0)
-            if item is not None:
-                table.setRowHidden(r, _item_category(item.text()) not in visible)
+            cells = [table.item(r, c) for c in range(table.columnCount())]
+            hide = visible is not None and cells[0] is not None and _item_category(cells[0].text()) not in visible
+            if q and not hide:
+                hide = not any(q in it.text().lower() for it in cells if it is not None)
+            table.setRowHidden(r, hide)
+
+    def _add_table_search(self, layout, table):
+        box = QLineEdit()
+        box.setPlaceholderText("🔍 Search this table…")
+        box.setClearButtonEnabled(True)
+        box.setFixedWidth(260)
+        box.setStyleSheet(
+            "QLineEdit { background-color: #222222; color: #e0e0e0; border: 1px solid #3a3a3a;"
+            " border-radius: 4px; padding: 4px 8px; font-size: 13px; }"
+            "QLineEdit:focus { border: 1px solid #e67e22; }")
+        table._search_box = box
+        box.textChanged.connect(lambda _t: self._filter_table(table))
+        # Re-filter after every refill; the deferred call runs once the filler has set the cell texts.
+        table.model().rowsInserted.connect(lambda *_: QTimer.singleShot(0, lambda: self._filter_table(table)))
+        layout.addWidget(box)
 
     def handle_clear_all_bosses(self):
         if self.selected_char_id is None:
