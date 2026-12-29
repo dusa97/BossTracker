@@ -104,9 +104,6 @@ ENABLE_ITEM_SCANNER = False
 
 # --- Boss difficulty tiers with 1-member crystal meso values ---
 BOSS_DIFFICULTY_MAP = {
-    "cygnus":    {"Easy":       9_112_500, "Normal":    14_450_000},
-    "hilla":     {"Hard":     11_250_000},
-    "pink bean": {"Chaos":    12_800_000},
     "zakum":     {"Chaos":    81_000_000},
     "pierre":    {"Chaos":    81_000_000},
     "von bon":   {"Chaos":    81_000_000},
@@ -142,15 +139,12 @@ MONTHLY_BOSSES = {"blackmage"}
 # From the MapleStory Wiki (Dec 2026); many HP values are the wiki's own estimates.
 BOSS_STATS = {
     ("zakum", "Chaos"): (180, "—", 140_700_000_000),
-    ("hilla", "Hard"): (190, "—", 16_800_000_000),
-    ("pink bean", "Chaos"): (190, "—", 69_300_000_000),
     ("pierre", "Chaos"): (190, "—", 80_000_000_000),
     ("von bon", "Chaos"): (190, "—", 100_000_000_000),
     ("crimson queen", "Chaos"): (190, "—", 140_000_000_000),
     ("vellum", "Chaos"): (190, "—", 200_000_000_000),
     ("papulatus", "Chaos"): (190, "—", 346_248_000_000),
     ("magnus", "Hard"): (190, "—", 81_960_000_000),
-    ("cygnus", "Normal"): (190, "—", 63_000_000_000),
     ("princess no", "Normal"): (180, "—", 500_000_000_000),
     ("akechi mitsuhide", "Normal"): (210, "—", 700_000_000_000),
     ("guardian angel slime", "Normal"): (220, "—", 3_430_000_000_000),
@@ -275,13 +269,15 @@ def _flame_item_level(slot, item):
 
 
 # In-game equip window, 5 x 6. Flameable slots are clickable; the rest are shown greyed for the familiar look.
+# New (2025) in-game equip window: 2 columns each side, the character in the middle ("@" = portrait,
+# 3 wide x 4 tall; "~" = covered by it), Weapon / Secondary / Emblem under the portrait.
 FLAME_EQUIP_GRID = (
-    ("Ring", None, "Hat", None, "Emblem"),
-    ("Ring", "Pendant 2", "Face Accessory", None, "Badge"),
-    ("Ring", "Pendant 1", "Eye Accessory", "Earrings", "Medal"),
-    ("Ring", "Weapon", "Top / Overall", "Shoulder", "Secondary"),
-    ("Pocket Item", "Belt", "Bottom", "Gloves", "Cape"),
-    (None, None, "Shoes", "Android", "Heart"),
+    ("Ring", "Face Accessory", "@", "~", "~", "Hat", "Cape"),
+    ("Ring", "Eye Accessory", "~", "~", "~", "Top / Overall", "Gloves"),
+    ("Ring", "Earrings", "~", "~", "~", "Bottom", "Shoes"),
+    ("Ring", "Pendant 2", "~", "~", "~", "Shoulder", "Medal"),
+    ("Belt", "Pendant 1", "Weapon", "Secondary", "Emblem", "Android", "Heart"),
+    ("Pocket Item", "Badge", None, None, None, None, None),
 )
 _FLAME_SLOT_SHORT = {"Face Accessory": "FACE", "Eye Accessory": "EYE", "Top / Overall": "TOP", "Pocket Item": "POCKET",
                      "Pendant 1": "PENDANT", "Pendant 2": "PENDANT", "Earrings": "EARRING", "Secondary": "SUB"}
@@ -360,6 +356,35 @@ FLAME_ICON_IDS = {  # item -> 'classes:maplestory.io id[:weapon type = id // 100
         "B:1462252:1462 T:1472275:1472 P:1482232:1482 P:1492245:1492 B:1522152:1522 P:1532157:1532 "
         "W:1542128:1542 M:1552130:1552 W:1562010:1562 W:1572010:1572 W:1582044:1582 B:1592022:1592",
 }
+# Accessories (every class): official in-game icons, so the scans match them exactly — e.g. our bundled Daybreak
+# Pendant picture was an older variant, and the full scan never recognised it.
+FLAME_ICON_IDS.update({
+    "Berserked": "WMBTP:1012632",
+    "Chaos Vellum's Helm": "WMBTP:1003722",
+    "Commanding Force Earring": "WMBTP:1032316",
+    "Cursed Blue Spellbook": "WMBTP:1162081",
+    "Cursed Green Spellbook": "WMBTP:1162082",
+    "Cursed Red Spellbook": "WMBTP:1162080",
+    "Cursed Yellow Spellbook": "WMBTP:1162083",
+    "Daybreak Pendant": "WMBTP:1122443",
+    "Dominator Pendant": "WMBTP:1122150 WMBTP:1122372 WMBTP:1122373",
+    "Dreamy Belt": "WMBTP:1132308",
+    "Enraged Zakum Belt": "WMBTP:1132296",
+    "Golden Clover Belt": "WMBTP:1132272 WMBTP:1132326 WMBTP:1132327",
+    "Immortal Legacy": "WMBTP:1143471",
+    "Magic Eye Patch": "WMBTP:1022278",
+    "Oath of Death": "WMBTP:1122447",
+    "Original Sin of Pride": "WMBTP:1012911",
+    "Papulatus Mark": "WMBTP:1022277",
+    "Reinforced Gollux Belt": "WMBTP:1132245",
+    "Reinforced Gollux Earrings": "WMBTP:1032222",
+    "Reinforced Gollux Pendant": "WMBTP:1122266",
+    "Source of Suffering": "WMBTP:1122430",
+    "Superior Gollux Belt": "WMBTP:1132246",
+    "Superior Gollux Earrings": "WMBTP:1032223",
+    "Superior Gollux Pendant": "WMBTP:1122267",
+    "Twilight Mark": "WMBTP:1012757",
+})
 FLAME_SINGLE_CARD = ("Weapon", "Medal", "Pocket Item")  # slots with only an "Equipped" card (no second item)
 FLAME_JOB_CLASS = {job: ("W" if main == ("STR",) else "B" if main == ("DEX",) else "M" if main == ("INT",)
                          else "T" if main == ("LUK",) else "TP") for job, (main, _s, _m) in FLAME_JOBS.items()}
@@ -3625,10 +3650,13 @@ class BossTrackerApp(QMainWindow):
 
         versions = [
             ("v1.44", "2026-12-29", [
-                "Crystal prices checked against the in-game Intense Power Crystal list: fixed Hard Bellona (4.135B), Normal Bellona (1.7304B), Hard Seren (1,096,562,500), Chaos Guardian Angel Slime (600,578,125), Normal Lotus (162,562,500), Normal Cygnus (14.45M), Easy Cygnus (9,112,500), Chaos Pink Bean (12.8M) and Hard Hilla (11.25M). Everything else already matched.",
+                "Crystal prices checked against the in-game Intense Power Crystal list: fixed Hard Bellona (4.135B), Normal Bellona (1.7304B), Hard Seren (1,096,562,500), Chaos Guardian Angel Slime (600,578,125) and Normal Lotus (162,562,500). Everything else already matched.",
+                "Removed Cygnus, Pink Bean and Hard Hilla from the boss list (your old clears for them stay in the save file).",
             ]),
             ("v1.43", "2026-12-29", [
                 "Removed the Item Results and Star Force tabs from the top bar. Your saved item results and Star Force data are kept.",
+                "Flame Calculator: accessories (belts, pendants, earrings, face/eye, pocket, medal) now use the official in-game icons from maplestory.io, so the scans recognise them — the full scan could get stuck on Daybreak Pendant before.",
+                "Flame Calculator: the equip window uses the new in-game layout — two columns of slots on each side, your character in the middle and Weapon / Secondary / Emblem underneath.",
                 "Flame Calculator: the Bonus Stat box is remembered (relative to the MapleStory window), so 📷 Scan flame and ▶ Full scan start right away — 'Change area' to redo it. Medal and Pocket item have a single card like the weapon.",
                 "Flame Calculator: '▶ Full scan' — drag a box around the Bonus Stat window once, then put each equipped item in it one by one; a small window shows where you are and it reads every flame by itself. The 'What to flame next' chart is bigger.",
                 "Flame Calculator: every class's items — 345 class/weapon icons from maplestory.io (downloaded for your class only), including newer weapons (Chakram, Martial Brace, Celestial Light, Spirit Walker Fan…), and each job's Weapon slot shows its own weapon type.",
@@ -7697,7 +7725,7 @@ class BossTrackerApp(QMainWindow):
         cont = QWidget()
         cont.setStyleSheet("background-color: #121212;")
         lay = QVBoxLayout(cont)
-        lay.setContentsMargins(24, 16, 120, 24)
+        lay.setContentsMargins(20, 14, 40, 20)
         lay.setSpacing(12)
 
         def h(text):
@@ -7705,9 +7733,10 @@ class BossTrackerApp(QMainWindow):
             lbl.setStyleSheet("color: #e67e22; font-size: 15px; font-weight: bold;")
             lay.addWidget(lbl)
 
-        def small(text):
+        def small(text, wrap=False):
             lbl = QLabel(text)
             lbl.setStyleSheet("color: #aaaaaa; font-size: 12px;")
+            lbl.setWordWrap(wrap)  # long hints wrap so the page fits a non-maximised window
             return lbl
 
         # 1) character + job + stat equivalence
@@ -7729,27 +7758,38 @@ class BossTrackerApp(QMainWindow):
         row.addWidget(self.flame_stats_lbl)
         row.addStretch()
         lay.addLayout(row)
-        row = QHBoxLayout()
+        wg = QGridLayout()
+        wg.setHorizontalSpacing(8)
+        wg.setVerticalSpacing(6)
         self.flame_weight_spins = []
-        for label in ("1 Secondary =", "1 ATT/MATT =", "1% All Stats =", "1% Dmg/Boss ="):
+        for i, label in enumerate(("1 Secondary =", "1 ATT/MATT =", "1% All Stats =", "1% Dmg/Boss =")):
             sp = QDoubleSpinBox()
             sp.setRange(0, 100)
             sp.setDecimals(3)
             sp.setSingleStep(0.5)
             sp.setStyleSheet(self._FLAME_COMBO_CSS)
             sp.valueChanged.connect(lambda _v: self._flame_changed())
-            row.addWidget(small(label))
-            row.addWidget(sp)
-            row.addWidget(small("main stat"))
-            row.addSpacing(10)
+            r, c = divmod(i, 2)
+            wg.addWidget(small(label), r, c * 4)
+            wg.addWidget(sp, r, c * 4 + 1)
+            wg.addWidget(small("main stat"), r, c * 4 + 2)
+            wg.setColumnMinimumWidth(c * 4 + 3, 18)
             self.flame_weight_spins.append(sp)
-        row.addStretch()
-        lay.addLayout(row)
+        self.flame_att_lbl = small("Weapon base ATT/MATT:")
+        self.flame_att_spin = QSpinBox()
+        self.flame_att_spin.setRange(0, 1000)
+        self.flame_att_spin.setStyleSheet(self._FLAME_COMBO_CSS)
+        self.flame_att_spin.setToolTip("The white (base) ATT/MATT number on your weapon's tooltip — needed for weapon ATT flame lines")
+        self.flame_att_spin.valueChanged.connect(lambda _v: self._flame_changed())
+        wg.addWidget(self.flame_att_lbl, 2, 0)
+        wg.addWidget(self.flame_att_spin, 2, 1)
+        wg.setColumnStretch(8, 1)
+        lay.addLayout(wg)
 
         # 2) equip window (same layout as in game)
         h("2) Equipment")
         lay.addWidget(small("Click a slot and pick its item, or scan your in-game equip window to fill them all. "
-                            "Hover a slot to see its item and flame score."))
+                            "Hover a slot to see its item and flame score.", wrap=True))
         scan_row = QHBoxLayout()
         self.flame_scan_btn = QPushButton("📷 Scan equip window")
         self.flame_scan_btn.setStyleSheet(
@@ -7777,6 +7817,32 @@ class BossTrackerApp(QMainWindow):
         self.flame_slot_btns = {}
         for r, cells in enumerate(FLAME_EQUIP_GRID):
             for c, slot in enumerate(cells):
+                if slot == "~":
+                    continue
+                if slot == "@":  # character portrait: name, job and the job's weapon
+                    por = QFrame()
+                    por.setObjectName("flamePortrait")
+                    por.setStyleSheet("QFrame#flamePortrait { background-color: qlineargradient(x1:0, y1:0, x2:0, y2:1,"
+                                      " stop:0 #3a2a30, stop:1 #1c1a1e); border: 1px solid #4a3a40; border-radius: 8px; }"
+                                      " QLabel { background: transparent; border: none; }")
+                    pv = QVBoxLayout(por)
+                    pv.setContentsMargins(6, 10, 6, 10)
+                    pv.addStretch()
+                    self.flame_portrait_icon = QLabel()
+                    self.flame_portrait_icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                    pv.addWidget(self.flame_portrait_icon)
+                    self.flame_portrait_name = QLabel("")
+                    self.flame_portrait_name.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                    self.flame_portrait_name.setWordWrap(True)
+                    self.flame_portrait_name.setStyleSheet("color: #ffffff; font-size: 14px; font-weight: bold;")
+                    pv.addWidget(self.flame_portrait_name)
+                    self.flame_portrait_job = QLabel("")
+                    self.flame_portrait_job.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                    self.flame_portrait_job.setStyleSheet("color: #e67e22; font-size: 12px;")
+                    pv.addWidget(self.flame_portrait_job)
+                    pv.addStretch()
+                    grid.addWidget(por, r, c, 4, 3)
+                    continue
                 if slot is None:
                     spacer = QWidget()
                     spacer.setFixedSize(56, 56)
@@ -7899,16 +7965,9 @@ class BossTrackerApp(QMainWindow):
         row = QHBoxLayout()
         self.flame_calc_title = QLabel("")
         self.flame_calc_title.setStyleSheet("color: #e0e0e0; font-size: 14px; font-weight: bold;")
+        self.flame_calc_title.setWordWrap(True)
         row.addWidget(self.flame_calc_title)
         row.addSpacing(20)
-        self.flame_att_lbl = small("Weapon base ATT/MATT:")
-        self.flame_att_spin = QSpinBox()
-        self.flame_att_spin.setRange(0, 1000)
-        self.flame_att_spin.setStyleSheet(self._FLAME_COMBO_CSS)
-        self.flame_att_spin.setToolTip("The white (base) ATT/MATT number on your weapon's tooltip")
-        self.flame_att_spin.valueChanged.connect(lambda _v: self._flame_changed())
-        row.addWidget(self.flame_att_lbl)
-        row.addWidget(self.flame_att_spin)
         row.addSpacing(16)
         self.flame_ocr_btn = QPushButton("📷 Scan flame")
         self.flame_ocr_btn.setStyleSheet(
@@ -7928,11 +7987,12 @@ class BossTrackerApp(QMainWindow):
         row.addWidget(area_btn)
         self.flame_ocr_status = QLabel("")
         self.flame_ocr_status.setStyleSheet("color: #aaaaaa; font-size: 12px;")
+        self.flame_ocr_status.setWordWrap(True)
         row.addWidget(self.flame_ocr_status)
         row.addStretch()
         lay.addLayout(row)
         lay.addWidget(small("Click the value your item has on each line (click again to clear). Boss items have "
-                            "exactly 4 lines. Tier chances: Powerful 3-6, Eternal 4-7, Abyssal 5-7."))
+                            "exactly 4 lines. Tier chances: Powerful 3-6, Eternal 4-7, Abyssal 5-7.", wrap=True))
         self.flame_result_lbl = QLabel("")
         self.flame_result_lbl.setTextFormat(Qt.TextFormat.RichText)
         self.flame_result_lbl.setStyleSheet("color: #e0e0e0; font-size: 13px; padding: 10px 14px; background-color: #1c1c1c;"
@@ -8285,7 +8345,7 @@ class BossTrackerApp(QMainWindow):
         if unknown:
             msg += f" Couldn't place: {'; '.join(unknown[:3])}."
             if slot == "Weapon" and not card.get("base_att"):
-                msg += " Fill in the weapon's base ATT and scan again for the ATT line."
+                msg += " Fill in the weapon's base ATT at the top (step 1) and scan again for the ATT line."
         self.flame_ocr_status.setText(msg)
 
     def _flame_setup(self, cid=None):
@@ -8323,7 +8383,7 @@ class BossTrackerApp(QMainWindow):
 
     def _flame_load_att(self):
         self._flame_loading = True
-        self.flame_att_spin.setValue(self._flame_card(slot="Weapon").get("base_att", 0) if self._flame_slot == "Weapon" else 0)
+        self.flame_att_spin.setValue(self._flame_card("eq", "Weapon").get("base_att", 0))
         self._flame_loading = False
 
     def _flame_select_slot(self, slot):
@@ -8358,8 +8418,7 @@ class BossTrackerApp(QMainWindow):
         st = self._flame_setup()
         st["job"] = self.flame_job_combo.currentText()
         st["weights"] = [sp.value() for sp in self.flame_weight_spins]
-        if self._flame_slot == "Weapon":
-            self._flame_card()["base_att"] = self.flame_att_spin.value()
+        self._flame_card("eq", "Weapon")["base_att"] = self.flame_att_spin.value()
         self.save_data()
         self._flame_refresh()
 
@@ -8426,6 +8485,10 @@ class BossTrackerApp(QMainWindow):
         main, sec, _m = FLAME_JOBS[st["job"]]
         self.flame_stats_lbl.setText(f"Main: {'/'.join(main)}" + (f"   Secondary: {'/'.join(sec)}" if sec else ""))
         base_att = st["slots"].get("Weapon", {}).get("base_att", 0)  # equipped weapon (for the tiles)
+        self.flame_portrait_name.setText(self.flame_char_combo.currentText())
+        self.flame_portrait_job.setText(st["job"])
+        wp = _flame_display_icon(st["slots"].get("Weapon", {}).get("item", ""), st["job"])
+        self.flame_portrait_icon.setPixmap(_scaled_pixmap(wp, 72) if wp else QPixmap())
         for slot, b in self.flame_slot_btns.items():
             s = st["slots"].get(slot, {})
             item = s.get("item", "")
@@ -8446,20 +8509,16 @@ class BossTrackerApp(QMainWindow):
         overview = slot is None
         self.flame_cards_box.setVisible(not overview)
         self.flame_overview.setVisible(overview)
-        self._flame_side.setFixedWidth(720 if overview else 350)
+        self._flame_side.setFixedWidth(620 if overview else 350)
         for wdg in (self.flame_table, self.flame_ocr_btn, self.flame_ocr_status):
             wdg.setVisible(not overview)
         if overview:
             self.flame_side_title.setText("What to flame next")
-            self.flame_att_lbl.setVisible(False)
-            self.flame_att_spin.setVisible(False)
             self.flame_result_lbl.setVisible(False)
             self.flame_calc_title.setText("Click a slot in the equip window to see its items and edit a flame.")
             self._flame_fill_overview(st, weights)
             return
         weapon = slot == "Weapon"
-        self.flame_att_lbl.setVisible(weapon)
-        self.flame_att_spin.setVisible(weapon)
         self.flame_ocr_btn.setToolTip("Open the item's Bonus Stat window in MapleStory with Details ON, click this, "
                                       "then drag a box around the window (only the first time — it remembers where). Fills this card's flame."
                                       + (" The ATT line needs the weapon's base ATT filled in." if weapon else ""))
@@ -8527,7 +8586,7 @@ class BossTrackerApp(QMainWindow):
         if not item:
             self.flame_result_lbl.setText("")
             return
-        note = ("<br><span style='color:#e74c3c'>Enter the weapon's base ATT above for ATT lines to count.</span>"
+        note = ("<br><span style='color:#e74c3c'>Enter the weapon's base ATT at the top (step 1) for ATT lines to count.</span>"
                 if weapon and not base_att else "")
         cur = _flame_score(flame, level, weights, base_att, weapon)
         n = sum(1 for v in flame.values() if v)
@@ -8567,7 +8626,7 @@ class BossTrackerApp(QMainWindow):
             lbl.setStyleSheet("color: #888888; font-size: 12px;")
             g.addWidget(lbl, 0, 0)
             return
-        per_row = 7
+        per_row = 6
         for i, (p, slot, target, item) in enumerate(sorted(entries, key=lambda e: -e[0])):
             r, c = divmod(i, per_row)
             tile = QToolButton()
