@@ -4,28 +4,31 @@ import ctypes
 from ctypes import wintypes
 import functools
 import io
+import itertools
+import math
 import json
 import os
 import re
 import subprocess
 import sys
 import tempfile
+import threading
 import urllib.request
 import zipfile
 from datetime import date, datetime, timedelta
 import numpy as np
-from PIL import Image, ImageEnhance
+from PIL import Image, ImageEnhance, ImageOps
 from PyQt6.QtCore import (
     Qt, QMimeData, QTimer, QPoint, QEvent, QRect, QSize, QThread, pyqtSignal,
     QBuffer, QIODevice,
 )
-from PyQt6.QtGui import QDrag, QPixmap, QPainter, QColor, QIcon, QLinearGradient, QFont, QPen
+from PyQt6.QtGui import QDrag, QPixmap, QPainter, QColor, QIcon, QLinearGradient, QFont, QPen, QImage
 from PyQt6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QGridLayout, QLabel, QScrollArea, QFrame, QPushButton, QInputDialog,
     QStackedWidget, QTableWidget, QTableWidgetItem, QHeaderView, QCalendarWidget,
     QDialog, QDialogButtonBox, QMessageBox, QTabWidget, QListWidget, QCheckBox,
-    QComboBox, QSpinBox, QLineEdit, QFileDialog, QPlainTextEdit, QProgressDialog
+    QComboBox, QSpinBox, QLineEdit, QFileDialog, QPlainTextEdit, QProgressDialog, QDoubleSpinBox, QMenu, QToolButton
 )
 
 if getattr(sys, 'frozen', False):
@@ -41,7 +44,7 @@ _BM_PATH = os.path.join(BOSS_ASSETS_DIR, "BlackMage.png")
 _SEREN_PATH = os.path.join(BOSS_ASSETS_DIR, "Seren.png")
 SEREN_AUTO_COMPLETE_MAX_PARTY = 1  # Complete All / Mark Done only tick Seren off for parties this size or smaller
 NUM_WEEKS_TO_SHOW = 4
-APP_VERSION = "v1.42"
+APP_VERSION = "v1.43"
 GITHUB_REPO = "dusa97/BossTracker"
 _ASSET_DIRS = ("assets", "boss", "sources")
 
@@ -208,6 +211,703 @@ def _max_force(force):
         return None
     step = (lambda n: n * 3 // 2) if kind == "ARC" else (lambda n: n + 50)
     return f"{kind} " + "/".join(str(step(int(n))) for n in nums.split("/")), "×1.5" if kind == "ARC" else "×1.25"
+
+
+# ── Flame calculator ────────────────────────────────────────────────────────
+# Boss-drop (flame-advantaged) items only: always 4 different lines, tiers 3-7.
+FLAME_TIER_PROBS = {
+    "Powerful Flame": {3: 0.20, 4: 0.30, 5: 0.36, 6: 0.14},
+    "Eternal Flame":  {4: 0.29, 5: 0.45, 6: 0.25, 7: 0.01},
+    "Abyssal Flame":  {5: 0.63, 6: 0.34, 7: 0.03},  # KMS official: 63/34/3 at tiers 3-5, +2 on boss items
+}
+FLAME_TIERS = (3, 4, 5, 6, 7)
+# Values follow StrategyWiki "MapleStory/Bonus Stats" (flame-advantage tables).
+_PURE = ("STR", "DEX", "INT", "LUK")
+_MIXED = tuple(f"{a}+{b}" for i, a in enumerate(_PURE) for b in _PURE[i + 1:])
+FLAME_LINES_ARMOR = _PURE + _MIXED + ("Max HP", "Max MP", "ATT", "MATT", "DEF", "Speed", "Jump",
+                                      "All Stats%", "Level Reduction")
+FLAME_LINES_WEAPON = _PURE + _MIXED + ("Max HP", "Max MP", "ATT", "MATT", "DEF", "Boss%", "Damage%",
+                                       "All Stats%", "Level Reduction")
+FLAME_DEFAULT_WEIGHTS = (0.125, 4.0, 10.0, 12.0)  # secondary, ATT, 1% all stat, 1% dmg/boss (whackybeanz defaults)
+
+_JOB_GROUPS = (
+    (("STR",), ("DEX",), False, ("Adele", "Aran", "Ark", "Blaster", "Buccaneer", "Cannoneer", "Dark Knight",
+                                 "Dawn Warrior", "Demon Slayer", "Erel Light", "Hayato", "Hero", "Kaiser", "Len",
+                                 "Mihile", "Paladin", "Shade", "Thunder Breaker", "Zero")),
+    (("DEX",), ("STR",), False, ("Angelic Buster", "Bowmaster", "Corsair", "Kain", "Marksman", "Mechanic",
+                                 "Mercedes", "Pathfinder", "Wild Hunter", "Wind Archer")),
+    (("INT",), ("LUK",), True, ("Arch Mage (F/P)", "Arch Mage (I/L)", "Battle Mage", "Beast Tamer", "Bishop",
+                                "Blaze Wizard", "Evan", "Illium", "Kanna", "Kinesis", "Lara", "Luminous", "Lynn")),
+    (("LUK",), ("DEX",), False, ("Hoyoung", "Khali", "Night Lord", "Night Walker", "Phantom")),
+    (("LUK",), ("DEX", "STR"), False, ("Cadena", "Dual Blade", "Shadower")),  # two secondary stats
+    (("STR", "DEX", "LUK"), (), False, ("Xenon",)),
+)
+FLAME_JOBS = {job: (main, sec, matt) for main, sec, matt, jobs in _JOB_GROUPS for job in jobs}
+
+FLAME_SLOTS = ("Hat", "Face Accessory", "Eye Accessory", "Earrings",
+               "Top / Overall", "Bottom", "Shoes", "Gloves",
+               "Cape", "Belt", "Pendant 1", "Pendant 2",
+               "Weapon", "Pocket Item", "Medal")  # equip-window order
+_PENDANTS = [("Oath of Death", 250), ("Source of Suffering", 160), ("Superior Gollux Pendant", 150),
+             ("Daybreak Pendant", 140), ("Dominator Pendant", 140), ("Reinforced Gollux Pendant", 140)]
+_ESA = (("Eternal", 250), ("Arcane Umbra", 200), ("Absolab", 160))
+FLAME_ITEMS = {  # slot: [(item, level)] — boss drops Lv 140+ only; levels are the items' fixed levels
+    "Weapon": [("Destiny Weapon", 250), ("Genesis Weapon", 200), ("Arcane Umbra Weapon", 200),
+               ("Absolab Weapon", 160), ("Fafnir Weapon", 150)],
+    "Hat": [(f"{n} Hat", lv) for n, lv in _ESA] + [("CRA Hat", 150), ("Chaos Vellum's Helm", 140)],
+    "Top / Overall": [("Eternal Top", 250), ("Arcane Umbra Overall", 200), ("Absolab Overall", 160), ("CRA Top", 150)],
+    "Bottom": [("Eternal Bottom", 250), ("CRA Bottom", 150)],
+    **{s: [(f"{n} {s}", lv) for n, lv in _ESA] for s in ("Shoes", "Gloves", "Cape")},
+    "Belt": [("Dreamy Belt", 200), ("Superior Gollux Belt", 150), ("Enraged Zakum Belt", 150),
+             ("Reinforced Gollux Belt", 140), ("Golden Clover Belt", 140)],
+    "Pendant 1": _PENDANTS, "Pendant 2": _PENDANTS,
+    "Earrings": [("Commanding Force Earring", 200), ("Superior Gollux Earrings", 150), ("Reinforced Gollux Earrings", 140)],
+    "Face Accessory": [("Original Sin of Pride", 250), ("Berserked", 160), ("Twilight Mark", 140)],
+    "Eye Accessory": [("Starving Blood-Red Wraith", 250), ("Magic Eye Patch", 160), ("Papulatus Mark", 145)],
+    "Medal": [("Immortal Legacy", 250)],  # the only medal that can be flamed (rolls like a Lv 250 item)
+    "Pocket Item": [("Cursed Red Spellbook", 160), ("Cursed Blue Spellbook", 160), ("Cursed Green Spellbook", 160),
+                    ("Cursed Yellow Spellbook", 160)],
+}
+
+
+def _flame_item_level(slot, item):
+    return dict(FLAME_ITEMS.get(slot, ())).get(item, 0)
+
+
+# In-game equip window, 5 x 6. Flameable slots are clickable; the rest are shown greyed for the familiar look.
+FLAME_EQUIP_GRID = (
+    ("Ring", None, "Hat", None, "Emblem"),
+    ("Ring", "Pendant 2", "Face Accessory", None, "Badge"),
+    ("Ring", "Pendant 1", "Eye Accessory", "Earrings", "Medal"),
+    ("Ring", "Weapon", "Top / Overall", "Shoulder", "Secondary"),
+    ("Pocket Item", "Belt", "Bottom", "Gloves", "Cape"),
+    (None, None, "Shoes", "Android", "Heart"),
+)
+_FLAME_SLOT_SHORT = {"Face Accessory": "FACE", "Eye Accessory": "EYE", "Top / Overall": "TOP", "Pocket Item": "POCKET",
+                     "Pendant 1": "PENDANT", "Pendant 2": "PENDANT", "Earrings": "EARRING", "Secondary": "SUB"}
+
+
+def _flame_icon(item):
+    """Icon path for a flame-calculator item: assets/flame/ first, then the shared assets/ folder."""
+    for d in (os.path.join(ITEMS_ASSETS_DIR, "flame"), ITEMS_ASSETS_DIR):
+        p = os.path.join(d, item + ".png")
+        if item and os.path.exists(p):
+            return p
+    return None
+
+
+FLAME_ICON_IDS = {  # item -> 'classes:maplestory.io id[:weapon type = id // 1000]' (W/M/B/T/P = Warrior/Magician/Bowman/Thief/Pirate)
+    "Absolab Cape": "W:1102775 M:1102794 B:1102795 T:1102796 P:1102797",
+    "Absolab Gloves": "W:1082636 M:1082637 B:1082638 T:1082639 P:1082640",
+    "Absolab Hat": "W:1004422 M:1004423 B:1004424 T:1004425 P:1004426",
+    "Absolab Overall": "W:1052882 M:1052887 B:1052888 T:1052889 P:1052890",
+    "Absolab Shoes": "W:1073030 M:1073032 B:1073033 T:1073034 P:1073035",
+    "Absolab Weapon": "M:1212115:1212 W:1213017:1213 B:1214017:1214 W:1215021:1215 P:1222109:1222 W:1232109:1232 "
+        "TP:1242116:1242 M:1252093:1252 M:1253017:1253 M:1254025:1254 M:1262017:1262 T:1272016:1272 "
+        "T:1272038:1272 M:1282016:1282 M:1282038:1282 T:1292017:1292 W:1302333:1302 W:1312199:1312 "
+        "W:1322250:1322 T:1332274:1332 T:1362135:1362 M:1372222:1372 M:1382259:1382 W:1402251:1402 "
+        "P:1403017:1403 T:1404017:1404 W:1412177:1412 W:1422184:1422 W:1432214:1432 W:1433021:1433 "
+        "W:1442268:1442 B:1452252:1452 B:1462239:1462 T:1472261:1472 T:1472266:1472 P:1482216:1482 "
+        "P:1492231:1492 B:1522138:1522 P:1532144:1532 W:1542108:1542 M:1552110:1552 W:1582017:1582 "
+        "B:1592019:1592",
+    "Arcane Umbra Cape": "W:1102940 M:1102941 B:1102942 T:1102943 P:1102944",
+    "Arcane Umbra Gloves": "W:1082695 M:1082696 B:1082697 T:1082698 P:1082699",
+    "Arcane Umbra Hat": "W:1004808 M:1004809 B:1004810 T:1004811 P:1004812",
+    "Arcane Umbra Overall": "W:1053063 M:1053064 B:1053065 T:1053066 P:1053067",
+    "Arcane Umbra Shoes": "W:1073158 M:1073159 B:1073160 T:1073161 P:1073162",
+    "Arcane Umbra Weapon": "M:1212120:1212 W:1213018:1213 B:1214018:1214 W:1215022:1215 P:1222113:1222 W:1232113:1232 "
+        "TP:1242121:1242 M:1252098:1252 M:1253018:1253 M:1254026:1254 M:1262039:1262 T:1272017:1272 "
+        "M:1282017:1282 T:1292018:1292 W:1302343:1302 W:1312203:1312 W:1322255:1322 T:1332279:1332 "
+        "T:1362140:1362 M:1372228:1372 M:1382265:1382 W:1402259:1402 P:1403018:1403 T:1404018:1404 "
+        "W:1412181:1412 W:1422189:1422 W:1432218:1432 W:1433022:1433 W:1442274:1442 B:1452257:1452 "
+        "B:1462243:1462 T:1472265:1472 P:1482221:1482 P:1482234:1482 P:1492235:1492 B:1522143:1522 "
+        "P:1532150:1532 W:1542117:1542 M:1552119:1552 W:1582023:1582 B:1592020:1592",
+    "CRA Bottom": "W:1062165 M:1062166 B:1062167 T:1062168 P:1062169",
+    "CRA Hat": "W:1003797 M:1003798 B:1003799 T:1003800 P:1003801",
+    "CRA Top": "W:1042254 M:1042255 B:1042256 T:1042257 P:1042258",
+    "Destiny Weapon": "M:1212142:1212 M:1212145:1212 W:1213053:1213 W:1213054:1213 B:1214049:1214 B:1214050:1214 "
+        "W:1215025:1215 W:1215041:1215 P:1222135:1222 P:1222136:1222 W:1232135:1232 W:1232136:1232 "
+        "TP:1242160:1242 TP:1242161:1242 M:1252129:1252 M:1252131:1252 M:1253029:1253 M:1253040:1253 "
+        "M:1254029:1254 M:1254090:1254 M:1262065:1262 M:1262066:1262 T:1272054:1272 T:1272055:1272 "
+        "M:1282054:1282 M:1282056:1282 T:1292050:1292 T:1292051:1292 W:1302373:1302 W:1302376:1302 "
+        "W:1312226:1312 W:1312227:1312 W:1322279:1322 W:1322283:1322 T:1332303:1332 T:1332305:1332 "
+        "T:1362161:1362 T:1362165:1362 M:1372251:1372 M:1372252:1372 M:1382287:1382 M:1382289:1382 "
+        "W:1402290:1402 W:1402295:1402 P:1403052:1403 P:1403054:1403 T:1404046:1404 T:1404047:1404 "
+        "W:1412197:1412 W:1412198:1412 W:1422208:1422 W:1422210:1422 W:1432240:1432 W:1432242:1432 "
+        "W:1433025:1433 W:1433026:1433 W:1442299:1442 W:1442301:1442 B:1452285:1452 B:1452287:1452 "
+        "B:1462268:1462 B:1462270:1462 T:1472288:1472 T:1472290:1472 P:1482245:1482 P:1482247:1482 "
+        "P:1492259:1492 P:1492261:1492 B:1522164:1522 B:1522167:1522 P:1532170:1532 P:1532172:1532 "
+        "W:1542149:1542 W:1542151:1542 M:1552152:1552 W:1562011:1562 W:1562012:1562 W:1572011:1572 "
+        "W:1572012:1572 W:1582058:1582 W:1582060:1582 B:1592049:1592 B:1592051:1592",
+    "Eternal Bottom": "W:1062285 M:1062286 B:1062287 T:1062288 P:1062289",
+    "Eternal Cape": "W:1103433 M:1103434 B:1103435 T:1103436 P:1103437",
+    "Eternal Gloves": "W:1082760 M:1082761 B:1082762 T:1082763 P:1082764",
+    "Eternal Hat": "W:1005980 M:1005981 B:1005982 T:1005983 P:1005984",
+    "Eternal Shoes": "W:1073629 M:1073630 B:1073631 T:1073632 P:1073633",
+    "Eternal Top": "W:1042433 M:1042434 B:1042435 T:1042436 P:1042437",
+    "Fafnir Weapon": "M:1212063:1212 W:1213016:1213 B:1214016:1214 W:1215019:1215 P:1222058:1222 W:1232057:1232 "
+        "TP:1242060:1242 M:1252015:1252 M:1253016:1253 M:1254023:1254 M:1262016:1262 T:1272015:1272 "
+        "M:1282015:1282 T:1292016:1292 W:1302275:1302 W:1312153:1312 W:1322203:1322 T:1332225:1332 "
+        "T:1362090:1362 T:1362147:1362 M:1372177:1372 M:1382208:1382 W:1402196:1402 P:1403016:1403 "
+        "T:1404016:1404 W:1412135:1412 W:1422140:1422 W:1432167:1432 W:1433019:1433 W:1442223:1442 "
+        "B:1452205:1452 B:1462193:1462 T:1472214:1472 P:1482168:1482 P:1492179:1492 B:1522094:1522 "
+        "P:1532098:1532 W:1542063:1542 M:1552063:1552 W:1582016:1582 B:1592018:1592",
+    "Genesis Weapon": "M:1212129:1212 W:1213022:1213 B:1214022:1214 W:1215024:1215 P:1222122:1222 W:1232122:1232 "
+        "TP:1242139:1242 M:1252106:1252 M:1253021:1253 M:1254028:1254 M:1262051:1262 T:1272040:1272 "
+        "M:1282040:1282 T:1292022:1292 W:1302355:1302 W:1312213:1312 W:1322264:1322 T:1332289:1332 "
+        "T:1362149:1362 M:1372237:1372 M:1382274:1382 W:1402268:1402 P:1403022:1403 T:1404022:1404 "
+        "W:1412189:1412 W:1422197:1422 W:1432227:1432 W:1433024:1433 W:1442285:1442 B:1452266:1452 "
+        "B:1462252:1462 T:1472275:1472 P:1482232:1482 P:1492245:1492 B:1522152:1522 P:1532157:1532 "
+        "W:1542128:1542 M:1552130:1552 W:1562010:1562 W:1572010:1572 W:1582044:1582 B:1592022:1592",
+}
+FLAME_SINGLE_CARD = ("Weapon", "Medal", "Pocket Item")  # slots with only an "Equipped" card (no second item)
+FLAME_JOB_CLASS = {job: ("W" if main == ("STR",) else "B" if main == ("DEX",) else "M" if main == ("INT",)
+                         else "T" if main == ("LUK",) else "TP") for job, (main, _s, _m) in FLAME_JOBS.items()}
+FLAME_JOB_CLASS.update({j: "P" for j in ("Buccaneer", "Cannoneer", "Shade", "Ark", "Thunder Breaker",
+                                         "Corsair", "Mechanic", "Angelic Buster")})
+# job -> weapon type (item id // 1000) shown on the Weapon slot. The scan uses every weapon of the class anyway.
+FLAME_JOB_WEAPON = {
+    "Hero": "1402", "Paladin": "1322", "Dark Knight": "1432", "Dawn Warrior": "1402", "Mihile": "1302", "Aran": "1442",
+    "Kaiser": "1402", "Blaster": "1582", "Adele": "1213", "Zero": "1572", "Hayato": "1542", "Demon Slayer": "1322",
+    "Erel Light": "1215", "Len": "1433",  # by elimination: the only warrior weapon types no other job uses
+    "Bowmaster": "1452", "Marksman": "1462", "Pathfinder": "1592", "Wind Archer": "1452", "Mercedes": "1522",
+    "Wild Hunter": "1462", "Kain": "1214",
+    "Arch Mage (F/P)": "1382", "Arch Mage (I/L)": "1382", "Bishop": "1382", "Blaze Wizard": "1382", "Evan": "1382",
+    "Battle Mage": "1382", "Luminous": "1212", "Beast Tamer": "1252", "Kanna": "1552", "Illium": "1282", "Kinesis": "1262",
+    "Lara": "1254", "Lynn": "1253",  # by elimination (Spirit Walker Fan / Celestial Light)
+    "Night Lord": "1472", "Night Walker": "1472", "Shadower": "1332", "Dual Blade": "1332", "Phantom": "1362",
+    "Cadena": "1272", "Hoyoung": "1292", "Khali": "1404", "Xenon": "1242",
+    "Buccaneer": "1482", "Shade": "1482", "Thunder Breaker": "1482", "Ark": "1482", "Corsair": "1492", "Mechanic": "1492",
+    "Cannoneer": "1532", "Angelic Buster": "1222",
+}
+_ICON_API = "https://maplestory.io/api/GMS/270/item/{}/icon"
+_ICON_CACHE = os.path.join(os.environ.get("LOCALAPPDATA") or _BASE_DIR, "BossTracker", "icons")
+
+
+def _flame_class_icon_ids(job):
+    """[(item, id, weapon type)] for every class-specific item icon this job can wear."""
+    cls = set(FLAME_JOB_CLASS.get(job, "WMBTP"))
+    out = []
+    for item, spec in FLAME_ICON_IDS.items():
+        for c, iid, tag in re.findall(r"([WMBTP]+):(\d+)(?::(.*?))?(?=\s+[WMBTP]+:\d|\s*$)", spec):
+            if cls & set(c):
+                out.append((item, iid, tag))
+    return out
+
+
+def _cached_icon(iid):
+    p = os.path.join(_ICON_CACHE, f"{iid}.png")
+    return p if os.path.exists(p) else None
+
+
+def _fetch_class_icons(job, progress=None):
+    """Download (once) this job's class icons from maplestory.io into the local cache. Returns how many are missing."""
+    todo = [iid for _item, iid, _t in _flame_class_icon_ids(job) if not _cached_icon(iid)]
+    if not todo:
+        return 0
+    os.makedirs(_ICON_CACHE, exist_ok=True)
+
+    def get(iid):
+        try:
+            req = urllib.request.Request(_ICON_API.format(iid), headers={"User-Agent": "BossTracker"})
+            with urllib.request.urlopen(req, timeout=20) as r:
+                data = r.read()
+            if data[:8] == b"\x89PNG\r\n\x1a\n":
+                tmp = os.path.join(_ICON_CACHE, f"{iid}.{threading.get_ident()}.tmp")  # unique: prefetch may run too
+                with open(tmp, "wb") as f:
+                    f.write(data)
+                os.replace(tmp, os.path.join(_ICON_CACHE, f"{iid}.png"))
+                return True
+        except Exception:
+            pass
+        return False
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(8) as pool:
+        for k, _ok in enumerate(pool.map(get, todo), 1):
+            if progress:
+                progress(k, len(todo))
+    _flame_icon_refs.cache_clear()
+    return sum(1 for iid in todo if not _cached_icon(iid))
+
+
+def _flame_display_icon(item, job):
+    """This job's version of the item (e.g. Eternal Mage Hat for a mage, Bladecaster for Adele) if it's cached,
+    otherwise the bundled picture."""
+    want = FLAME_JOB_WEAPON.get(job, "")
+    best = None
+    for it, iid, tag in _flame_class_icon_ids(job):
+        if it == item and _cached_icon(iid):
+            if not want or tag == want:
+                return _cached_icon(iid)
+            best = best or _cached_icon(iid)
+    return best or _flame_icon(item)
+
+
+class _IconFetchThread(QThread):
+    done = pyqtSignal()
+
+    def __init__(self, job, parent=None):
+        super().__init__(parent)
+        self.job = job
+
+    def run(self):
+        _fetch_class_icons(self.job)
+        self.done.emit()
+
+
+# Equip-window scan: find each known item icon in a screenshot by template matching (no OCR needed).
+# Real matches score < 50 (mean squared RGB error per pixel); wrong icons score > 3000.
+_FLAME_MATCH_MAX = 500
+
+
+@functools.lru_cache(maxsize=4)
+def _flame_icon_refs(job):
+    """[(item, gray, rgb, mask)] for every game-size icon: the bundled picture of each item plus this job's
+    class versions from the maplestory.io cache. Upscaled pictures (> 48 px) can't match 1:1 game icons."""
+    by_item = {}
+    for item in dict.fromkeys(n for items in FLAME_ITEMS.values() for n, _lv in items):
+        by_item[item] = [_flame_icon(item)]
+    for item, iid, _t in _flame_class_icon_ids(job):
+        by_item.setdefault(item, []).append(_cached_icon(iid))
+    refs = []
+    for item, paths in by_item.items():
+        for p in filter(None, paths):
+            try:
+                im = np.asarray(Image.open(p).convert("RGBA"), dtype=np.float32)
+            except OSError:
+                continue
+            ys, xs = np.where(im[..., 3] > 200)
+            if len(ys) < 30 or max(im.shape[:2]) > 48:
+                continue
+            im = im[ys.min():ys.max() + 1, xs.min():xs.max() + 1]
+            mask = (im[..., 3] > 200).astype(np.float32)
+            refs.append((item, im[..., :3] @ np.float32([0.299, 0.587, 0.114]), im[..., :3], mask))
+    return refs
+
+
+def _scan_equip_items(shot, job, progress=None):
+    """{slot: item} found in an RGB screenshot (H, W, 3) of the in-game equip window."""
+    shot = shot.astype(np.float32)
+    gray = shot @ np.float32([0.299, 0.587, 0.114])
+    H, W = gray.shape
+    Hp, Wp = 1 << (H + 64).bit_length(), 1 << (W + 64).bit_length()
+    fi, fi2 = np.fft.rfft2(gray, (Hp, Wp)), np.fft.rfft2(gray * gray, (Hp, Wp))
+    refs = _flame_icon_refs(job)
+    dets = []
+    for k, (item, g, rgb, mk) in enumerate(refs):
+        if progress and k % 25 == 0:
+            progress(k, len(refs))
+        h, w = g.shape
+        if h > H or w > W:
+            continue
+        n = mk.sum()
+        s_i2 = np.fft.irfft2(fi2 * np.conj(np.fft.rfft2(mk, (Hp, Wp))), (Hp, Wp))[:H - h + 1, :W - w + 1]
+        s_it = np.fft.irfft2(fi * np.conj(np.fft.rfft2(mk * g, (Hp, Wp))), (Hp, Wp))[:H - h + 1, :W - w + 1]
+        ssd = s_i2 - 2 * s_it + (mk * g * g).sum()
+        for _ in range(2):  # two best spots, so two identical pendants are both found
+            y, x = np.unravel_index(np.argmin(ssd), ssd.shape)
+            mse = float((((shot[y:y + h, x:x + w] - rgb) ** 2).sum(-1) * mk).sum() / n / 3)
+            if mse <= _FLAME_MATCH_MAX:
+                dets.append((mse, item, int(x), int(y), w, h))
+            ssd[max(0, y - h // 2):y + h // 2 + 1, max(0, x - w // 2):x + w // 2 + 1] = np.inf
+    found, taken = [], []
+    for mse, item, x, y, w, h in sorted(dets):
+        if not any(abs(x - tx) < w / 2 and abs(y - ty) < h / 2 for tx, ty in taken):
+            taken.append((x, y))
+            found.append((y, item))
+    out, pendants = {}, []
+    for y, item in found:
+        slots = [s for s, v in FLAME_ITEMS.items() if item in dict(v)]
+        if "Pendant 1" in slots:
+            pendants.append((y, item))
+        elif slots and slots[0] not in out:
+            out[slots[0]] = item
+    for slot, (_y, item) in zip(("Pendant 2", "Pendant 1"), sorted(pendants)):  # Pendant 2 sits above Pendant 1
+        out[slot] = item
+    return out
+
+
+def _maple_window_center():
+    """Physical-pixel centre of the MapleStory window, or None if it isn't open (or is minimised)."""
+    try:
+        user32 = ctypes.windll.user32
+        hwnd = user32.FindWindowW("MapleStoryClass", None) or user32.FindWindowW(None, "MapleStory")
+        if not hwnd or user32.IsIconic(hwnd):
+            return None
+        r = wintypes.RECT()
+        if not user32.GetWindowRect(hwnd, ctypes.byref(r)):
+            return None
+        return (r.left + r.right) // 2, (r.top + r.bottom) // 2
+    except (AttributeError, OSError):
+        return None
+
+
+def _maple_window_rect():
+    """(left, top, right, bottom) of the MapleStory window in physical pixels, or None."""
+    try:
+        user32 = ctypes.windll.user32
+        hwnd = user32.FindWindowW("MapleStoryClass", None) or user32.FindWindowW(None, "MapleStory")
+        if not hwnd or user32.IsIconic(hwnd):
+            return None
+        r = wintypes.RECT()
+        return (r.left, r.top, r.right, r.bottom) if user32.GetWindowRect(hwnd, ctypes.byref(r)) else None
+    except (AttributeError, OSError):
+        return None
+
+
+def _screen_for_physical_point(x, y):
+    """QScreen containing a physical-pixel point (screens' top-left is native; size scales with DPI)."""
+    for sc in QApplication.screens():
+        g, d = sc.geometry(), sc.devicePixelRatio()
+        if g.x() <= x < g.x() + g.width() * d and g.y() <= y < g.y() + g.height() * d:
+            return sc
+    return None
+
+
+# ── Flame OCR: read the in-game "Bonus Stat" window (Details on) ────────────────────────
+# Windows OCR (no install) on the game's pixel font: it reads names and most numbers but drops values ending in
+# "%". So each text line is read twice in ONE OCR call — as-is and with its last glyph cut off — and every value is
+# checked against the real flame table for the item's level before it's accepted.
+_FLAME_OCR_SCRIPT = r'''
+param([string]$ImagePath)
+Add-Type -AssemblyName System.Runtime.WindowsRuntime
+$asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object { $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' })[0]
+function Await($WinRtTask, $ResultType) {
+    $asTask = $asTaskGeneric.MakeGenericMethod($ResultType)
+    $netTask = $asTask.Invoke($null, @($WinRtTask))
+    $netTask.Wait(-1) | Out-Null
+    $netTask.Result
+}
+[Windows.Media.Ocr.OcrEngine, Windows.Foundation, ContentType = WindowsRuntime] | Out-Null
+[Windows.Storage.StorageFile, Windows.Storage, ContentType = WindowsRuntime] | Out-Null
+[Windows.Graphics.Imaging.BitmapDecoder, Windows.Graphics, ContentType = WindowsRuntime] | Out-Null
+$file = Await ([Windows.Storage.StorageFile]::GetFileFromPathAsync($ImagePath)) ([Windows.Storage.StorageFile])
+$stream = Await ($file.OpenAsync([Windows.Storage.FileAccessMode]::Read)) ([Windows.Storage.Streams.IRandomAccessStream])
+$decoder = Await ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])
+$bitmap = Await ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
+$engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages()
+if ($null -eq $engine) { Write-Output "__OCR_ENGINE_UNAVAILABLE__"; exit }
+$result = Await ($engine.RecognizeAsync($bitmap)) ([Windows.Media.Ocr.OcrResult])
+foreach ($line in $result.Lines) { $ys = @($line.Words | ForEach-Object { $_.BoundingRect.Y }); $y = [int]$ys[0]; Write-Output ("$y|" + $line.Text) }
+'''
+
+
+def _ocr_lines(img):
+    """[(y, text)] from Windows OCR for a PIL image; None if OCR isn't available."""
+    d = tempfile.mkdtemp(prefix="bt_ocr_")
+    ip, sp = os.path.join(d, "img.png"), os.path.join(d, "ocr.ps1")
+    try:
+        img.save(ip)
+        with open(sp, "w", encoding="utf-8") as f:
+            f.write(_FLAME_OCR_SCRIPT)
+        r = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+                            "-File", sp, "-ImagePath", ip], capture_output=True, timeout=30,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except (OSError, subprocess.SubprocessError):
+        return None
+    finally:
+        for p in (ip, sp):
+            try:
+                os.remove(p)
+            except OSError:
+                pass
+        try:
+            os.rmdir(d)
+        except OSError:
+            pass
+    out = r.stdout.decode("utf-8", "replace")
+    if r.returncode != 0 or "__OCR_ENGINE_UNAVAILABLE__" in out:
+        return None
+    lines = []
+    for ln in out.splitlines():
+        y, _, t = ln.partition("|")
+        if y.strip().lstrip("-").isdigit() and t.strip():
+            lines.append((int(y), t.strip()))
+    return lines
+
+
+def _flame_text_lines(rgb):
+    """Crops (x0, x1, y0, y1) of each light-grey text line, skipping the green tier badges."""
+    f = rgb.astype(np.int16)
+    mx, mn = f.max(-1), f.min(-1)
+    text = (mn > 120) & (mx - mn < 45)  # light grey, unsaturated = game text
+    green = (f[..., 1] - f[..., 0] > 40) & (f[..., 1] - f[..., 2] > 15) & (f[..., 1] > 90)  # badge teal, not the blue glow
+    for x in np.where(text.sum(0) > 20)[0]:  # erase window borders: vertical runs taller than any glyph
+        col = text[:, x]
+        edges = np.flatnonzero(np.diff(np.r_[0, col.astype(np.int8), 0]))
+        for a, b in zip(edges[::2], edges[1::2]):
+            if b - a > 20:
+                text[a:b, x] = False
+    rows = np.where(text.sum(1) > 0)[0]
+    lines, start = [], None
+    for y in range(rgb.shape[0] + 1):
+        on = y < rgb.shape[0] and text[y].any()
+        if on and start is None:
+            start = y
+        elif not on and start is not None:
+            if 6 <= y - start <= 30:  # game text is 9-14 px tall; taller blocks are artwork, not stat lines
+                lines.append((start, y))
+            start = None
+    out = []
+    for y0, y1 in lines:
+        band = text[y0:y1].copy()
+        gcols = green[y0:y1].sum(0) >= 3
+        if gcols.any():  # drop the badge (first green block from the left) and everything left of it
+            g = np.where(gcols)[0]
+            end = g[0]
+            while end + 1 < len(gcols) and gcols[end + 1]:
+                end += 1
+            band[:, :end + 1] = False
+        cols = np.where(band.any(0))[0]
+        if len(cols):
+            out.append((int(cols.min()), int(cols.max()) + 1, y0, y1, band))
+    return out
+
+
+_OCR_FIX = (("LI-JK", "LUK"), ("LIJK", "LUK"), ("LJK", "LUK"), ("LUX", "LUK"), ("INIT", "INT"), ("1NT", "INT"),
+            ("|NT", "INT"), ("5TR", "STR"), ("$TR", "STR"), ("0EX", "DEX"), ("DFX", "DEX"))
+
+
+_DIGIT_FIX = str.maketrans({"S": "5", "O": "0", "D": "0", "I": "1", "L": "1", "|": "1", "B": "8", "Z": "2", "G": "6"})
+
+
+def _parse_flame_line(text):
+    """(stat, number) from one OCR'd line like 'STR. LUK +42' or 'All Stats +5', else (None, None)."""
+    import difflib
+    t = text.upper().replace(" T ", "T ")
+    for a, b in _OCR_FIX:
+        t = t.replace(a, b)
+    t = re.sub(r"\bIN\s+T\b", "INT", t)
+    # value: what follows "+"/"-", with letters OCR confuses for digits fixed ("+3S" -> 35)
+    m = re.findall(r"[+-]\s*([0-9SOILBZG|]{1,4})", t)
+    raw = m[-1].translate(_DIGIT_FIX) if m else (re.findall(r"(\d+)", t) or [""])[-1]
+    num = int(raw) if raw.isdigit() else None
+    words = re.findall(r"[A-Z0-9$|]{2,5}", t.split("+")[0])
+    base = []
+    for wd in words:  # fuzzy stat names: DFX/0EX -> DEX, LJK -> LUK, 5TR -> STR
+        hit = wd if wd in _PURE else (difflib.get_close_matches(wd, _PURE, n=1, cutoff=0.6) or [None])[0]
+        if hit and hit not in base:
+            base.append(hit)
+    if "ALL STAT" in t:
+        stat = "All Stats%"
+    elif "BOSS" in t:
+        stat = "Boss%"
+    elif "LEVEL" in t or "REQ" in t:
+        stat = "Level Reduction"
+    elif "DAMAGE" in t or "DMG" in t:
+        stat = "Damage%"
+    elif "MAGIC" in t:
+        stat = "MATT"
+    elif "ATT" in t:
+        stat = "ATT"
+    elif "HP" in t:
+        stat = "Max HP"
+    elif "MP" in t:
+        stat = "Max MP"
+    elif "DEF" in t:
+        stat = "DEF"
+    elif "SPEED" in t:
+        stat = "Speed"
+    elif "JUMP" in t:
+        stat = "Jump"
+    elif len(base) == 2:
+        stat = "+".join(sorted(base, key=_PURE.index))
+    elif len(base) == 1:
+        stat = base[0]
+    else:
+        return None, None
+    return stat, num
+
+
+def _flame_tier_for(stat, value, level, base_att=0, weapon=False):
+    """Tier (1-7) whose flame value equals `value` for this item, else None."""
+    if value is None:
+        return None
+    for t in range(7, 0, -1):
+        if _flame_value(stat, t, level, base_att, weapon) == value:
+            return t
+    return None
+
+
+def _read_flame_window(rgb, level, weapon=False, base_att=0):
+    """Read the Bonus Stat window. Returns (flame {stat: tier}, item-name text lines, lines we couldn't place)."""
+    found = _flame_text_lines(rgb)
+    if not found:
+        return {}, [], []
+    gray = 255 - rgb.astype(np.float32).mean(-1)  # dark text on white for OCR
+    # Windows OCR is unstable on this font (the same line came back as "INT +35", "DEXI INT +35", "DEX, INT +35"
+    # depending on margin/scale), so every line is read in 3 layouts plus once with its last glyph ("%") cut.
+    # ponytail: a 4th layout costs ~0 (it's one OCR call either way) if a line still slips through.
+    LAYOUTS = ((3.0, 24), (3.0, 120), (4.5, 60))
+    KINDS = len(LAYOUTS) + 1
+    tallest = max(y1 - y0 for _x0, _x1, y0, y1, _b in found)
+    widest = max(x1 - x0 for x0, x1, *_ in found)
+    slot_h = int(tallest * 4.5) + 80
+    sheet = Image.new("L", (int(widest * 4.5) + 260, slot_h * KINDS * len(found)), 255)
+    for k, (x0, x1, y0, y1, band) in enumerate(found):
+        crop = ImageOps.autocontrast(Image.fromarray(np.clip(gray[y0:y1, x0:x1], 0, 255).astype(np.uint8)))
+        for j, (sc, pad) in enumerate(LAYOUTS):
+            im = crop.resize((int(crop.width * sc), int(crop.height * sc)), Image.LANCZOS)
+            sheet.paste(im, (pad, (k * KINDS + j) * slot_h + 30))
+        cols = np.where(band[:, x0:x1].any(0))[0]  # glyph gaps -> cut the last glyph (usually "%")
+        gaps = [i for i in range(1, len(cols)) if cols[i] - cols[i - 1] > 1]
+        if gaps:
+            cut = int(cols[gaps[-1] - 1]) + 1
+            im = crop.crop((0, 0, cut, crop.height))
+            sheet.paste(im.resize((im.width * 3, im.height * 3), Image.LANCZOS), (24, (k * KINDS + KINDS - 1) * slot_h + 30))
+    ocr, per = [], max(1, 9000 // (slot_h * KINDS))  # Windows OCR silently fails on images > ~10000 px
+    for c0 in range(0, len(found), per):
+        part = _ocr_lines(sheet.crop((0, c0 * KINDS * slot_h, sheet.width, min(len(found), c0 + per) * KINDS * slot_h)))
+        if part is None:
+            return None, [], []
+        ocr += [(y + c0 * KINDS * slot_h, t) for y, t in part]
+    reads = {}  # line -> [(kind, text)]
+    for y, t in ocr:
+        idx = int(y // slot_h)
+        reads.setdefault(idx // KINDS, []).append((idx % KINDS, t))
+
+    flame, names, unknown = {}, [], []
+    for k in range(len(found)):
+        texts = reads.get(k, [])
+        votes = {}
+        for kind, txt in texts:
+            stat, num = _parse_flame_line(txt)
+            if stat is None or num is None:
+                continue
+            tier = _flame_tier_for(stat, num, level, base_att, weapon)
+            if tier is None and kind == KINDS - 1 and stat.endswith("%") and num >= 10:
+                tier = _flame_tier_for(stat, num // 10, level, base_att, weapon)  # "+59": a sliver of "%" was left
+            if tier is None or (kind == KINDS - 1 and not stat.endswith("%")):
+                continue  # the cut copy is only trusted for % values
+            votes[(stat, tier)] = votes.get((stat, tier), 0) + 1 + ("+" in stat)  # two-stat reads win ties
+        if votes:
+            stat, tier = max(votes, key=votes.get)
+            if stat not in flame:
+                flame[stat] = tier
+            continue
+        shown = next((t for kind, t in texts if kind == 0), texts[0][1] if texts else "")
+        if not shown:
+            continue
+        (unknown if re.search(r"[+-]\s*\d", shown) else names).append(shown)  # only "+value" lines are reported
+    return flame, names, unknown
+
+
+def _icon_match_mse(rgb, refs, scale=2):
+    """Best mean squared RGB error of any of `refs` (from _flame_icon_refs) anywhere in `rgb`, icons drawn at
+    `scale`x (the Bonus Stat window shows the item icon at 2x). Real matches score < 100, other items > 2000."""
+    shot = rgb.astype(np.float32)
+    gray = shot @ np.float32([0.299, 0.587, 0.114])
+    H, W = gray.shape
+    Hp, Wp = 1 << (H + 128).bit_length(), 1 << (W + 128).bit_length()
+    fi, fi2 = np.fft.rfft2(gray, (Hp, Wp)), np.fft.rfft2(gray * gray, (Hp, Wp))
+    best = float("inf")
+    for _item, _g, col, mk in refs:
+        col = np.kron(col, np.ones((scale, scale, 1), np.float32))
+        mk = np.kron(mk, np.ones((scale, scale), np.float32))
+        h, w = mk.shape
+        if h > H or w > W:
+            continue
+        g = col @ np.float32([0.299, 0.587, 0.114])
+        s2 = np.fft.irfft2(fi2 * np.conj(np.fft.rfft2(mk, (Hp, Wp))), (Hp, Wp))[:H - h + 1, :W - w + 1]
+        st = np.fft.irfft2(fi * np.conj(np.fft.rfft2(mk * g, (Hp, Wp))), (Hp, Wp))[:H - h + 1, :W - w + 1]
+        y, x = np.unravel_index(np.argmin(s2 - 2 * st + (mk * g * g).sum()), s2.shape)
+        best = min(best, float((((shot[y:y + h, x:x + w] - col) ** 2).sum(-1) * mk).sum() / mk.sum() / 3))
+    return best
+
+
+def _qpixmap_to_rgb(pix):
+    img = pix.toImage().convertToFormat(QImage.Format.Format_RGB888)
+    w, h = img.width(), img.height()
+    ptr = img.constBits()
+    ptr.setsize(img.sizeInBytes())
+    return np.frombuffer(ptr, np.uint8).reshape(h, img.bytesPerLine())[:, :w * 3].reshape(h, w, 3).copy()
+
+
+def _flame_value(stat, tier, level, base_att=0, weapon=False):
+    """Stat a flame line of this tier gives on an item of this level."""
+    if stat in _PURE or stat == "DEF":  # 8/tier at 140-159 … 11 at 200-229, 12 at 230+
+        return (level // 20 + 1 if level < 200 else 11 if level < 230 else 12) * tier
+    if stat in _MIXED:  # 4 at 120-159, 5 at 160-199, 6 at 200-249, 7 at 250+
+        return (level // 40 + 1 if level < 200 else 6 if level < 250 else 7) * tier
+    if stat in ("Max HP", "Max MP"):  # 30 per 10 levels up to 199, then 20 per 10 levels (600 at 200, 700 at 250)
+        return (level // 10 * 30 if level < 200 else 600 + (level - 200) // 10 * 20) * tier
+    if stat in ("ATT", "MATT"):
+        if not weapon:
+            return tier
+        # flame-advantage weapons: % of base ATT = band × tier × 1.1^(tier-3), band = level/40 + 1, rounded up
+        # (StrategyWiki's table stops at "200+ = 6"; Lv 250 Destiny weapons use 7, as in mafhcow's calculator)
+        pct = (level // 40 + 1) * tier * 1.1 ** (tier - 3)
+        return math.ceil(round(base_att * pct / 100, 6))
+    if stat == "Boss%":
+        return 2 * tier
+    if stat == "Level Reduction":
+        return 5 * tier
+    return tier  # Speed, Jump, All Stats%, Damage%
+
+
+def _flame_weights(job, w_sec, w_att, w_all, w_dmg):
+    """Main-stat value of 1 point of each flame stat for this job."""
+    main, sec, matt = FLAME_JOBS[job]
+    wt = {s: 1.0 if s in main else (w_sec if s in sec else 0.0) for s in _PURE}
+    for m in _MIXED:
+        a, b = m.split("+")
+        wt[m] = wt[a] + wt[b]
+    wt["MATT" if matt else "ATT"] = w_att
+    wt["All Stats%"] = w_all * len(main)
+    wt["Boss%"] = wt["Damage%"] = w_dmg
+    return wt
+
+
+_TOTAL_ORDER = ("Max HP", "Max MP", "ATT", "MATT", "DEF", "Speed", "Jump", "All Stats%", "Boss%", "Damage%",
+                "Level Reduction")
+
+
+def _flame_totals(flame, level, base_att=0, weapon=False):
+    """What the flame adds in total, like the game shows it: 'STR +144 · LUK +42 · All Stats +5%'."""
+    tot = {}
+    for stat, tier in flame.items():
+        if not tier:
+            continue
+        v = _flame_value(stat, tier, level, base_att, weapon)
+        for part in (stat.split("+") if stat in _MIXED else [stat]):
+            tot[part] = tot.get(part, 0) + v
+    out = [f"{p} +{tot[p]}" for p in _PURE if p in tot]
+    for k in _TOTAL_ORDER:
+        if k in tot:
+            out.append(f"Required Level -{tot[k]}" if k == "Level Reduction"
+                       else f"{k[:-1]} +{tot[k]}%" if k.endswith("%") else f"{k} +{tot[k]}")
+    return " · ".join(out)
+
+
+def _flame_score(flame, level, weights, base_att=0, weapon=False):
+    return sum(_flame_value(s, t, level, base_att, weapon) * weights.get(s, 0)
+               for s, t in flame.items() if t)
+
+
+@functools.lru_cache(maxsize=16)
+def _flame_score_dist(level, weapon, base_att, weights_key, flame_type):
+    """Exact distribution of the flame score for one reroll: (sorted unique scores, their probabilities).
+    ponytail: assumes every line type is equally likely to be picked (KMS line weights not public)."""
+    w = dict(weights_key)
+    probs = FLAME_TIER_PROBS[flame_type]
+    tiers = list(probs)
+    lines = FLAME_LINES_WEAPON if weapon else FLAME_LINES_ARMOR
+    s = np.array([[_flame_value(st, t, level, base_att, weapon) * w.get(st, 0) for t in tiers] for st in lines])
+    c = np.array(list(itertools.combinations(range(len(lines)), 4)))
+    tot = (s[c[:, 0]][:, :, None, None, None] + s[c[:, 1]][:, None, :, None, None]
+           + s[c[:, 2]][:, None, None, :, None] + s[c[:, 3]][:, None, None, None, :]).ravel()
+    p = np.array([probs[t] for t in tiers])
+    pr = np.tile(np.einsum("i,j,k,l->ijkl", p, p, p, p).ravel(), len(c)) / len(c)
+    uniq, inv = np.unique(np.round(tot, 6), return_inverse=True)
+    return uniq, np.bincount(inv, weights=pr)
+
+
+def _flame_beat_chance(cur, level, weights, flame_type, base_att=0, weapon=False):
+    """(chance one reroll scores higher than `cur`, average reroll score, expected score gained per flame
+    when you only keep better results — mafhcow's E[gain])."""
+    scores, pr = _flame_score_dist(level, weapon, base_att, tuple(sorted(weights.items())), flame_type)
+    better = scores > cur + 1e-6
+    return float(pr[better].sum()), float((scores * pr).sum()), float(((scores - cur) * pr)[better].sum())
 
 
 def _fmt_hp(n):
@@ -1175,7 +1875,7 @@ $bitmap = Await ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.S
 $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages()
 if ($null -eq $engine) { Write-Output "__OCR_ENGINE_UNAVAILABLE__"; exit }
 $result = Await ($engine.RecognizeAsync($bitmap)) ([Windows.Media.Ocr.OcrResult])
-Write-Output $result.Text
+foreach ($line in $result.Lines) { Write-Output $line.Text }
 '''
 
 # --- Global hotkey (F9) so capture can fire while hovering an item, without moving the mouse ---
@@ -1378,15 +2078,21 @@ def _count_star_icons(pixmap: QPixmap, band_frac: float = 0.10, min_area: int = 
 class _RegionCaptureOverlay(QWidget):
     """Full-screen frozen-screenshot overlay for drag-selecting a capture region."""
 
-    def __init__(self, screenshot: QPixmap, on_selected, on_cancel):
+    def __init__(self, screenshot: QPixmap, on_selected, on_cancel, geometry=None):
         super().__init__()
         self._pixmap = screenshot
+        self._dpr = screenshot.devicePixelRatio() or 1.0
         self._on_selected = on_selected
         self._on_cancel = on_cancel
         self._origin = None
         self._current_rect = QRect()
         self.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint | Qt.WindowType.Tool)
-        self.setGeometry(0, 0, screenshot.width(), screenshot.height())
+        self.setGeometry(geometry or QRect(0, 0, int(screenshot.width() / self._dpr), int(screenshot.height() / self._dpr)))
+
+    def _px(self, r):
+        """Widget (logical) rect -> screenshot pixel rect."""
+        d = self._dpr
+        return QRect(int(r.x() * d), int(r.y() * d), int(r.width() * d), int(r.height() * d))
         self.setCursor(Qt.CursorShape.CrossCursor)
 
     def paintEvent(self, event):
@@ -1394,7 +2100,7 @@ class _RegionCaptureOverlay(QWidget):
         painter.drawPixmap(0, 0, self._pixmap)
         painter.fillRect(self.rect(), QColor(0, 0, 0, 110))
         if not self._current_rect.isNull():
-            painter.drawPixmap(self._current_rect, self._pixmap, self._current_rect)
+            painter.drawPixmap(self._current_rect, self._pixmap, self._px(self._current_rect))
             painter.setPen(QColor("#e67e22"))
             painter.drawRect(self._current_rect.adjusted(0, 0, -1, -1))
 
@@ -1412,15 +2118,22 @@ class _RegionCaptureOverlay(QWidget):
         if self._origin is None:
             return
         rect = self._current_rect
+        self._finished = True  # the selection (or the cancel below) handles getting BossTracker back
         self.close()
         if rect.width() > 5 and rect.height() > 5:
-            self._on_selected(self._pixmap.copy(rect))
+            self.selected_rect = self._px(rect)
+            self._on_selected(self._pixmap.copy(self.selected_rect))
         else:
             self._on_cancel()
 
     def keyPressEvent(self, e):
         if e.key() == Qt.Key.Key_Escape:
             self.close()
+
+    def closeEvent(self, e):
+        super().closeEvent(e)
+        if not getattr(self, "_finished", False):
+            self._finished = True
             self._on_cancel()
 
 
@@ -1452,6 +2165,8 @@ class BossTrackerApp(QMainWindow):
         self._pitched_expanded = set()
         self._pitched_log_expanded = set()
         self.char_exclusion_history = {}
+        self.char_flame_setups = {}
+        self.flame_scan_area = None  # where the Bonus Stat window is: {"rel": bool, "x", "y", "w", "h"} (physical px)
         self.char_drop_rate_history = {}
         self._all_tasks_update_in_progress = False
         self._task_drag_state = None
@@ -1485,6 +2200,7 @@ class BossTrackerApp(QMainWindow):
         self.build_boss_info_page()  # stack index 7 — must stay right before the scanner (8)
         if ENABLE_ITEM_SCANNER:
             self.build_item_scanner_page()
+        self.build_flame_calc_page()  # appended last; its stack index is stored in self._flame_idx
 
         self.view_stack.setCurrentIndex(0)
         self.load_data()
@@ -1658,6 +2374,8 @@ class BossTrackerApp(QMainWindow):
             "pitched_tracked_chars": self.pitched_tracked_chars,
             "char_exclusion_history": {str(k): v for k, v in self.char_exclusion_history.items()},
             "char_drop_rate_history": {str(k): v for k, v in self.char_drop_rate_history.items()},
+            "char_flame_setups": {str(k): v for k, v in self.char_flame_setups.items()},
+            "flame_scan_area": self.flame_scan_area,
             "saved_item_drops": {
                 f"{k[0]}|{k[1]}": v for k, v in self.saved_item_drops.items()
             },
@@ -1721,6 +2439,8 @@ class BossTrackerApp(QMainWindow):
                 self.pitched_tracked_chars = [cid for cid, items in self.char_pitched_tracker.items() if items]
             self.char_exclusion_history = {int(k): v for k, v in data.get("char_exclusion_history", {}).items()}
             self.char_drop_rate_history = {int(k): v for k, v in data.get("char_drop_rate_history", {}).items()}
+            self.char_flame_setups = {int(k): v for k, v in data.get("char_flame_setups", {}).items()}
+            self.flame_scan_area = data.get("flame_scan_area")
             global LABEL_FONT_SIZE
             LABEL_FONT_SIZE = data.get("label_font_size", 11)
             self._backfill_missing_dates()
@@ -2072,6 +2792,10 @@ class BossTrackerApp(QMainWindow):
         self.tab_boss_info.setStyleSheet(btn_style)
         self.tab_boss_info.setCheckable(True)
 
+        self.tab_flame = QPushButton("Flame Calculator")
+        self.tab_flame.setStyleSheet(btn_style)
+        self.tab_flame.setCheckable(True)
+
         self.tab_item_scanner = QPushButton("Item Scanner")
         self.tab_item_scanner.setStyleSheet(btn_style)
         self.tab_item_scanner.setCheckable(True)
@@ -2086,8 +2810,8 @@ class BossTrackerApp(QMainWindow):
         menu_hbox.addWidget(self.tab_tracker)
         menu_hbox.addWidget(self.tab_stats)
         menu_hbox.addWidget(self.tab_all_tasks)
-        menu_hbox.addWidget(self.tab_item_results)
-        menu_hbox.addWidget(self.tab_pitched_items)
+        # Item Results / Star Force tabs hidden (little use); pages and data still exist, re-add these two lines to bring them back.
+        menu_hbox.addWidget(self.tab_flame)
         menu_hbox.addWidget(self.tab_boss_info)
         if ENABLE_ITEM_SCANNER:
             menu_hbox.addWidget(self.tab_item_scanner)
@@ -2168,7 +2892,7 @@ class BossTrackerApp(QMainWindow):
         refresh = {
             2: self.update_statistics_charts, 4: self.update_all_tasks_page,
             5: self.update_item_results_page, 6: self.update_pitched_items_page,
-            7: self.update_boss_info_page,
+            7: self.update_boss_info_page, getattr(self, "_flame_idx", -1): self.update_flame_page,
         }.get(stack_idx)
         if refresh:
             refresh()
@@ -2900,6 +3624,20 @@ class BossTrackerApp(QMainWindow):
         layout.addWidget(title)
 
         versions = [
+            ("v1.43", "2026-12-29", [
+                "Removed the Item Results and Star Force tabs from the top bar. Your saved item results and Star Force data are kept.",
+                "Flame Calculator: the Bonus Stat box is remembered (relative to the MapleStory window), so 📷 Scan flame and ▶ Full scan start right away — 'Change area' to redo it. Medal and Pocket item have a single card like the weapon.",
+                "Flame Calculator: '▶ Full scan' — drag a box around the Bonus Stat window once, then put each equipped item in it one by one; a small window shows where you are and it reads every flame by itself. The 'What to flame next' chart is bigger.",
+                "Flame Calculator: every class's items — 345 class/weapon icons from maplestory.io (downloaded for your class only), including newer weapons (Chakram, Martial Brace, Celestial Light, Spirit Walker Fan…), and each job's Weapon slot shows its own weapon type.",
+                "Flame Calculator: with no slot selected (or clicking the selected slot again) the side panel shows 'What to flame next' — every item you have, equipped ones outlined in orange, sorted by the chance one more flame improves it (Powerful / Eternal / Abyssal). Removed the rating line.",
+                "Flame Calculator: shows the flame's total stats under the score (e.g. STR +144 · LUK +42 · All Stats +5%), and adds Abyssal Flames (tiers 5-7 at 63/34/3%, KMS official odds) next to Powerful and Eternal.",
+                "Flame Calculator: '📷 Scan flame' — drag a box around an item's Bonus Stat window (Details ON) and it reads the flame lines with Windows' built-in text recognition and fills them in (weapons too — the ATT line needs the weapon's base ATT). The weapon slot has a single card.",
+                "Flame Calculator: clicking a slot opens a side panel with two cards — the item you have equipped and another item for that slot. Click a card to edit its flame, see how much better or worse the other one is, and press '⇄ Equip this' to swap them.",
+                "Flame Calculator: Lv 250 (Destiny) weapon ATT lines fixed, Dual Blade / Shadower / Cadena count both DEX and STR as secondary, and each flame type now shows the expected score gained per flame (ideas from mafhcow's flame calculator).",
+                "Flame Calculator: added Daybreak Pendant, Dominator Pendant, Twilight Mark and the Medal slot (Immortal Legacy, the only medal that can be flamed).",
+                "Flame Calculator: '📷 Scan equip window' — drag a box around your in-game Equipment window and it recognises the items by their icons and fills the slots for you. Item icons for your class come from maplestory.io (downloaded once, then cached).",
+                "New Flame Calculator tab (based on whackybeanz): pick a character and job, click each slot in the equip window to choose its boss item (levels are fixed), then click your flame lines. It shows your flame score in main stat and the exact chance a Powerful or Eternal Flame beats it.",
+            ]),
             ("v1.42", "2026-12-25", [
                 "Statistics: every table now has its own search box. Type a boss, item, character, week or month to show only the matching rows. It works together with the Pitched / Dawn / Brilliant / Others checkboxes.",
                 "Boss Clears tables are taller again, so you see about 15 rows at once instead of 3.",
@@ -6930,6 +7668,934 @@ class BossTrackerApp(QMainWindow):
         root.addWidget(sc)
 
         self.view_stack.addWidget(page)
+
+    # ── Flame Calculator page ───────────────────────────────────────────
+    _FLAME_COMBO_CSS = (
+        "QComboBox, QSpinBox, QDoubleSpinBox { background-color: #2a2a2a; color: white; border: 1px solid #3a3a3a;"
+        " border-radius: 4px; padding: 3px 6px; font-size: 12px; }"
+        "QComboBox QAbstractItemView { background-color: #2a2a2a; color: white; selection-background-color: #3a4a5a; }")
+    _FLAME_SLOT_CSS = (
+        "QToolButton {{ background-color: #3a3f47; color: #8a909a; border: {b}; border-radius: 6px;"
+        " font-size: 9px; font-weight: bold; }}"
+        "QToolButton:hover {{ background-color: #4a505a; border: 2px solid #e67e22; }}")
+
+    def build_flame_calc_page(self):
+        self._flame_loading = False
+        self._flame_slot = None  # None = side panel shows the "what to flame next" overview
+        self._flame_target = "eq"
+        self._flame_overview_type = "Eternal Flame"
+        self._full = None  # full-scan state while one is running
+        self._flame_scan_mode = "equip"  # which card the calculator edits: "eq" (equipped) or "spare" (other item)
+        page = QWidget()
+        page.setStyleSheet("background-color: #121212;")
+        sc = QScrollArea()
+        sc.setWidgetResizable(True)
+        sc.setStyleSheet("background: transparent; border: none;")
+        cont = QWidget()
+        cont.setStyleSheet("background-color: #121212;")
+        lay = QVBoxLayout(cont)
+        lay.setContentsMargins(24, 16, 120, 24)
+        lay.setSpacing(12)
+
+        def h(text):
+            lbl = QLabel(text)
+            lbl.setStyleSheet("color: #e67e22; font-size: 15px; font-weight: bold;")
+            lay.addWidget(lbl)
+
+        def small(text):
+            lbl = QLabel(text)
+            lbl.setStyleSheet("color: #aaaaaa; font-size: 12px;")
+            return lbl
+
+        # 1) character + job + stat equivalence
+        h("1) Character")
+        row = QHBoxLayout()
+        self.flame_char_combo = QComboBox()
+        self.flame_char_combo.setMinimumWidth(200)
+        self.flame_job_combo = QComboBox()
+        self.flame_job_combo.addItems(sorted(FLAME_JOBS))
+        for w in (self.flame_char_combo, self.flame_job_combo):
+            w.setStyleSheet(self._FLAME_COMBO_CSS)
+        row.addWidget(small("Character:"))
+        row.addWidget(self.flame_char_combo)
+        row.addSpacing(16)
+        row.addWidget(small("Job:"))
+        row.addWidget(self.flame_job_combo)
+        self.flame_stats_lbl = small("")
+        row.addSpacing(12)
+        row.addWidget(self.flame_stats_lbl)
+        row.addStretch()
+        lay.addLayout(row)
+        row = QHBoxLayout()
+        self.flame_weight_spins = []
+        for label in ("1 Secondary =", "1 ATT/MATT =", "1% All Stats =", "1% Dmg/Boss ="):
+            sp = QDoubleSpinBox()
+            sp.setRange(0, 100)
+            sp.setDecimals(3)
+            sp.setSingleStep(0.5)
+            sp.setStyleSheet(self._FLAME_COMBO_CSS)
+            sp.valueChanged.connect(lambda _v: self._flame_changed())
+            row.addWidget(small(label))
+            row.addWidget(sp)
+            row.addWidget(small("main stat"))
+            row.addSpacing(10)
+            self.flame_weight_spins.append(sp)
+        row.addStretch()
+        lay.addLayout(row)
+
+        # 2) equip window (same layout as in game)
+        h("2) Equipment")
+        lay.addWidget(small("Click a slot and pick its item, or scan your in-game equip window to fill them all. "
+                            "Hover a slot to see its item and flame score."))
+        scan_row = QHBoxLayout()
+        self.flame_scan_btn = QPushButton("📷 Scan equip window")
+        self.flame_scan_btn.setStyleSheet(
+            "QPushButton { background-color: #e67e22; color: white; border: none; border-radius: 4px;"
+            " padding: 6px 14px; font-size: 12px; font-weight: bold; } QPushButton:hover { background-color: #d35400; }")
+        self.flame_scan_btn.setToolTip("Open the Equipment window in MapleStory (100% scale), click this, "
+                                       "then drag a box around the window.")
+        self.flame_scan_btn.clicked.connect(lambda _c: self._flame_start_scan("equip"))
+        self.flame_scan_status = small("")
+        scan_row.addWidget(self.flame_scan_btn)
+        self.flame_full_btn = QPushButton("▶ Full scan (all flames)")
+        self.flame_full_btn.setStyleSheet(self.flame_scan_btn.styleSheet())
+        self.flame_full_btn.setToolTip("Goes through every equipped item: drag a box around the Bonus Stat window once, "
+                                       "then put each item it asks for in the window — it reads the flame by itself.")
+        self.flame_full_btn.clicked.connect(lambda _c: self._full_scan_start())
+        scan_row.addWidget(self.flame_full_btn)
+        scan_row.addWidget(self.flame_scan_status)
+        scan_row.addStretch()
+        lay.addLayout(scan_row)
+        win = QFrame()
+        win.setStyleSheet("QFrame { background-color: #23262b; border: 1px solid #3a3f47; border-radius: 10px; }")
+        grid = QGridLayout(win)
+        grid.setContentsMargins(12, 12, 12, 12)
+        grid.setSpacing(6)
+        self.flame_slot_btns = {}
+        for r, cells in enumerate(FLAME_EQUIP_GRID):
+            for c, slot in enumerate(cells):
+                if slot is None:
+                    spacer = QWidget()
+                    spacer.setFixedSize(56, 56)
+                    spacer.setStyleSheet("background: transparent; border: none;")
+                    grid.addWidget(spacer, r, c)
+                    continue
+                b = QToolButton()
+                b.setFixedSize(56, 56)
+                b.setIconSize(QSize(44, 44))
+                if slot in FLAME_SLOTS:
+                    b.clicked.connect(lambda _c, s=slot: self._flame_select_slot(s))
+                    self.flame_slot_btns[slot] = b
+                else:
+                    b.setEnabled(False)
+                    b.setText(_FLAME_SLOT_SHORT.get(slot, slot.upper()))
+                    b.setToolTip(f"{slot} — can't be flamed")
+                    b.setStyleSheet("QToolButton { background-color: #2b2f35; color: #555a62; border: 1px solid #33373d;"
+                                    " border-radius: 6px; font-size: 9px; font-weight: bold; }")
+                grid.addWidget(b, r, c)
+        side = QFrame()
+        side.setObjectName("flameSide")
+        side.setStyleSheet("QFrame#flameSide { background-color: #1a1c20; border: 1px solid #3a3f47; border-radius: 10px; }"
+                           " QLabel { background: transparent; border: none; }")
+        side.setFixedWidth(350)
+        sl = QVBoxLayout(side)
+        sl.setContentsMargins(14, 12, 14, 12)
+        sl.setSpacing(10)
+        self.flame_side_title = QLabel("")
+        self.flame_side_title.setStyleSheet("color: #e67e22; font-size: 14px; font-weight: bold; border: none;")
+        sl.addWidget(self.flame_side_title)
+        btn_css = ("QPushButton { background-color: #2a2a2a; color: #e0e0e0; border: 1px solid #3a3a3a; border-radius: 4px;"
+                   " padding: 4px 10px; font-size: 12px; } QPushButton:hover { background-color: #e67e22; color: white; }"
+                   " QPushButton:disabled { color: #555555; }")
+        self.flame_cards = {}
+        self.flame_cards_box = QWidget()
+        cards_l = QVBoxLayout(self.flame_cards_box)
+        cards_l.setContentsMargins(0, 0, 0, 0)
+        cards_l.setSpacing(10)
+        sl.addWidget(self.flame_cards_box)
+        # overview: every item (equipped + other) by chance that one more flame improves it
+        self.flame_overview = QWidget()
+        ov = QVBoxLayout(self.flame_overview)
+        ov.setContentsMargins(0, 0, 0, 0)
+        orow = QHBoxLayout()
+        orow.addWidget(QLabel("Chance one flame improves it —"))
+        self.flame_overview_combo = QComboBox()
+        self.flame_overview_combo.addItems(list(FLAME_TIER_PROBS))
+        self.flame_overview_combo.setCurrentText("Eternal Flame")
+        self.flame_overview_combo.setStyleSheet(self._FLAME_COMBO_CSS)
+        self.flame_overview_combo.currentTextChanged.connect(lambda t: (setattr(self, "_flame_overview_type", t),
+                                                                       self._flame_refresh()))
+        orow.addWidget(self.flame_overview_combo)
+        orow.addStretch()
+        ov.addLayout(orow)
+        legend = QLabel("<span style='color:#e67e22'>■</span> equipped   <span style='color:#6a707a'>■</span> other item"
+                        " · click one to open it")
+        legend.setTextFormat(Qt.TextFormat.RichText)
+        legend.setStyleSheet("color: #888888; font-size: 11px;")
+        ov.addWidget(legend)
+        self.flame_overview_grid = QGridLayout()
+        self.flame_overview_grid.setHorizontalSpacing(2)
+        self.flame_overview_grid.setVerticalSpacing(8)
+        ov.addLayout(self.flame_overview_grid)
+        sl.addWidget(self.flame_overview)
+        for target, label in (("eq", "Equipped"), ("spare", "Other item")):
+            card = QFrame()
+            card.setObjectName("flameCard")
+            card.setFixedWidth(320)
+            card.setCursor(Qt.CursorShape.PointingHandCursor)
+            card.setToolTip("Click to edit this item's flame in the calculator below")
+            cl = QVBoxLayout(card)
+            cl.setContentsMargins(10, 8, 10, 8)
+            head = QLabel(label)
+            head.setStyleSheet("color: #aaaaaa; font-size: 11px; font-weight: bold; border: none;")
+            cl.addWidget(head)
+            r = QHBoxLayout()
+            icon = QLabel()
+            icon.setFixedSize(44, 44)
+            icon.setStyleSheet("border: none;")
+            name = QLabel("")
+            name.setWordWrap(True)
+            name.setStyleSheet("color: #e0e0e0; font-size: 13px; font-weight: bold; border: none;")
+            r.addWidget(icon)
+            r.addWidget(name, 1)
+            cl.addLayout(r)
+            info = QLabel("")
+            info.setTextFormat(Qt.TextFormat.RichText)
+            info.setWordWrap(True)
+            info.setStyleSheet("color: #cccccc; font-size: 12px; border: none;")
+            info.setMinimumHeight(40)
+            cl.addWidget(info)
+            br = QHBoxLayout()
+            change = QPushButton("Change item")
+            change.setStyleSheet(btn_css)
+            change.clicked.connect(lambda _c, t=target: self._flame_pick_item(self._flame_slot, t))
+            br.addWidget(change)
+            equip = None
+            if target == "spare":
+                equip = QPushButton("⇄ Equip this")
+                equip.setStyleSheet(btn_css)
+                equip.setToolTip("Swap: this becomes your equipped item and the equipped one moves here")
+                equip.clicked.connect(lambda _c: self._flame_swap())
+                br.addWidget(equip)
+            br.addStretch()
+            cl.addLayout(br)
+            card.mousePressEvent = lambda _e, t=target: self._flame_select_target(t)
+            cards_l.addWidget(card)
+            self.flame_cards[target] = {"frame": card, "icon": icon, "name": name, "info": info, "equip": equip}
+        sl.addStretch()
+        self._flame_side = side
+        wrow = QHBoxLayout()
+        wrow.addWidget(win, alignment=Qt.AlignmentFlag.AlignTop)
+        wrow.addSpacing(16)
+        wrow.addWidget(side, alignment=Qt.AlignmentFlag.AlignTop)
+        wrow.addStretch()
+        lay.addLayout(wrow)
+
+        # 3) calculator
+        h("3) Flame Calculator")
+        row = QHBoxLayout()
+        self.flame_calc_title = QLabel("")
+        self.flame_calc_title.setStyleSheet("color: #e0e0e0; font-size: 14px; font-weight: bold;")
+        row.addWidget(self.flame_calc_title)
+        row.addSpacing(20)
+        self.flame_att_lbl = small("Weapon base ATT/MATT:")
+        self.flame_att_spin = QSpinBox()
+        self.flame_att_spin.setRange(0, 1000)
+        self.flame_att_spin.setStyleSheet(self._FLAME_COMBO_CSS)
+        self.flame_att_spin.setToolTip("The white (base) ATT/MATT number on your weapon's tooltip")
+        self.flame_att_spin.valueChanged.connect(lambda _v: self._flame_changed())
+        row.addWidget(self.flame_att_lbl)
+        row.addWidget(self.flame_att_spin)
+        row.addSpacing(16)
+        self.flame_ocr_btn = QPushButton("📷 Scan flame")
+        self.flame_ocr_btn.setStyleSheet(
+            "QPushButton { background-color: #e67e22; color: white; border: none; border-radius: 4px;"
+            " padding: 5px 12px; font-size: 12px; font-weight: bold; } QPushButton:hover { background-color: #d35400; }"
+            " QPushButton:disabled { background-color: #3a3a3a; color: #777777; }")
+        self.flame_ocr_btn.setToolTip("Open the item's Bonus Stat window in MapleStory with Details ON, click this, "
+                                      "then drag a box around the window. Fills this card's flame.")
+        self.flame_ocr_btn.clicked.connect(lambda _c: self._flame_quick_scan())
+        row.addWidget(self.flame_ocr_btn)
+        area_btn = QPushButton("Change area")
+        area_btn.setStyleSheet("QPushButton { background-color: #2a2a2a; color: #cccccc; border: 1px solid #3a3a3a;"
+                               " border-radius: 4px; padding: 5px 10px; font-size: 12px; }"
+                               " QPushButton:hover { background-color: #3a3a3a; color: white; }")
+        area_btn.setToolTip("Drag a new box around the Bonus Stat window (if you moved it in the game)")
+        area_btn.clicked.connect(lambda _c: self._flame_start_scan("flame"))
+        row.addWidget(area_btn)
+        self.flame_ocr_status = QLabel("")
+        self.flame_ocr_status.setStyleSheet("color: #aaaaaa; font-size: 12px;")
+        row.addWidget(self.flame_ocr_status)
+        row.addStretch()
+        lay.addLayout(row)
+        lay.addWidget(small("Click the value your item has on each line (click again to clear). Boss items have "
+                            "exactly 4 lines. Tier chances: Powerful 3-6, Eternal 4-7, Abyssal 5-7."))
+        self.flame_result_lbl = QLabel("")
+        self.flame_result_lbl.setTextFormat(Qt.TextFormat.RichText)
+        self.flame_result_lbl.setStyleSheet("color: #e0e0e0; font-size: 13px; padding: 10px 14px; background-color: #1c1c1c;"
+                                            " border: 1px solid #e67e22; border-radius: 6px;")
+        self.flame_result_lbl.setWordWrap(True)
+        self.flame_table = QTableWidget(0, 2 + len(FLAME_TIERS))
+        self.flame_table.setHorizontalHeaderLabels(["Stat"] + [f"Tier {t}" for t in FLAME_TIERS] + ["Worth"])
+        self.flame_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        self.flame_table.verticalHeader().setVisible(False)
+        self.flame_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.flame_table.setSelectionMode(QTableWidget.SelectionMode.NoSelection)
+        self.flame_table.setMinimumHeight(560)
+        self.flame_table.setStyleSheet(
+            "QTableWidget { background-color: #1c1c1c; color: #e0e0e0; gridline-color: #2d2d2d;"
+            " border: 1px solid #2d2d2d; font-size: 13px; }"
+            "QHeaderView::section { background-color: #e67e22; color: white; font-weight: bold;"
+            " border: 1px solid #2d2d2d; padding: 4px; }")
+        self.flame_table.cellClicked.connect(self._flame_cell_clicked)
+        lay.addWidget(self.flame_result_lbl)  # odds right above the table, so they're visible while clicking lines
+        lay.addWidget(self.flame_table)
+        lay.addStretch()
+
+        self.flame_char_combo.currentIndexChanged.connect(lambda _i: self._flame_load_char())
+        self.flame_job_combo.currentTextChanged.connect(lambda _t: self._flame_changed())
+        sc.setWidget(cont)
+        self._flame_scroll = sc
+        QVBoxLayout(page).addWidget(sc)
+        page.layout().setContentsMargins(0, 0, 0, 0)
+        self._flame_idx = self.view_stack.count()
+        self.view_stack.addWidget(page)
+        self._tab_buttons[self._flame_idx] = self.tab_flame
+        self.tab_flame.clicked.connect(lambda _c: self.switch_global_tab(self._flame_idx))
+
+    def _flame_start_scan(self, mode="equip"):
+        if self.flame_char_combo.currentData() is None:
+            return
+        self._flame_scan_mode = mode
+        if mode == "flame":
+            self.flame_ocr_status.setText("Drag a box around the Bonus Stat window (Esc to cancel)…")
+        else:
+            self.flame_scan_status.setText("Drag a box around your equip window (Esc to cancel)…")
+        self.showMinimized()  # out of the screenshot, but the taskbar button stays
+        QTimer.singleShot(350, self._flame_grab_screen)
+
+    def _flame_grab_screen(self):
+        from PyQt6.QtGui import QCursor
+        c = _maple_window_center()  # open the box on the monitor MapleStory is on
+        screen = ((_screen_for_physical_point(*c) if c else None)
+                  or QApplication.screenAt(QCursor.pos()) or QApplication.primaryScreen())
+        self._capture_overlay = _RegionCaptureOverlay(
+            screen.grabWindow(0), self._flame_scan_region, self._flame_scan_cancelled, screen.geometry())
+        self._capture_overlay.show()
+        self._capture_overlay.activateWindow()
+
+    def _flame_scan_cancelled(self):
+        self.showNormal()
+        if getattr(self, "_flame_scan_mode", "") == "full":
+            self.flame_scan_status.setText("Full scan cancelled.")
+            return
+        (self.flame_ocr_status if getattr(self, "_flame_scan_mode", "equip") == "flame"
+         else self.flame_scan_status).setText("Scan cancelled.")
+
+    def _flame_scan_region(self, pix):
+        self.showNormal()
+        self.activateWindow()
+        ov = getattr(self, "_capture_overlay", None)
+        if self._flame_scan_mode in ("flame", "full") and getattr(ov, "selected_rect", None) is not None:
+            self._save_scan_area(ov.selected_rect, ov.screen())
+        if self._flame_scan_mode == "flame":
+            self._flame_ocr_region(pix)
+            return
+        if self._flame_scan_mode == "full" and ov is not None:
+            self._full_scan_begin(ov.selected_rect, ov.screen())
+            return
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            job = self._flame_setup()["job"]
+
+            def dl(k, n):
+                self.flame_scan_status.setText(f"Downloading {job} item icons (first time only)… {k}/{n}")
+                QApplication.processEvents()
+            failed = _fetch_class_icons(job, dl)
+
+            def progress(k, n):
+                self.flame_scan_status.setText(f"Looking for items… {k * 100 // n}%")
+                QApplication.processEvents()
+            found = _scan_equip_items(_qpixmap_to_rgb(pix), job, progress)
+        finally:
+            QApplication.restoreOverrideCursor()
+        if not found:
+            self.flame_scan_status.setText(("Couldn't download item icons (no internet?). " if failed else "") + "No items found. Make sure the whole equip window is in the box "
+                                           "and the game UI is at 100% size.")
+            return
+        slots = self._flame_setup()["slots"]
+        for slot, item in found.items():
+            s = slots.setdefault(slot, {})
+            if s.get("item") != item:
+                s["item"], s["flame"] = item, {}
+        self.save_data()
+        self._flame_refresh()
+        missing = [s for s in FLAME_SLOTS if s not in found]
+        self.flame_scan_status.setText(f"Found {len(found)} of {len(FLAME_SLOTS)} items."
+                                       + (f" Not recognised: {', '.join(missing)} (pick those by hand)." if missing else "")
+                                       + (f" ({failed} icons couldn't be downloaded — check your internet.)" if failed else ""))
+
+    def _save_scan_area(self, rect, screen):
+        """Remember the dragged Bonus Stat box, relative to the MapleStory window when it's open."""
+        g = screen.geometry()
+        x, y = g.x() + rect.x(), g.y() + rect.y()
+        mw = _maple_window_rect()
+        self.flame_scan_area = ({"rel": True, "x": x - mw[0], "y": y - mw[1]} if mw else {"rel": False, "x": x, "y": y})
+        self.flame_scan_area.update(w=rect.width(), h=rect.height())
+        self.save_data()
+
+    def _scan_area_now(self):
+        """(screen, rect inside that screen) for the remembered box, or None if there isn't one."""
+        a = self.flame_scan_area
+        if not a:
+            return None
+        x, y = a["x"], a["y"]
+        if a.get("rel"):
+            mw = _maple_window_rect()
+            if not mw:
+                return None
+            x, y = x + mw[0], y + mw[1]
+        screen = _screen_for_physical_point(x + a["w"] // 2, y + a["h"] // 2)
+        if screen is None:
+            return None
+        g = screen.geometry()
+        return screen, QRect(x - g.x(), y - g.y(), a["w"], a["h"])
+
+    def _flame_quick_scan(self):
+        """Scan flame with the remembered area: no box to drag."""
+        if self._flame_slot is None:
+            return
+        where = self._scan_area_now()
+        if where is None:
+            self._flame_start_scan("flame")
+            return
+        self.flame_ocr_status.setText("Reading…")
+        self.showMinimized()  # out of the screenshot, but the taskbar button stays
+
+        def grab():
+            try:
+                screen, rect = where
+                pix = screen.grabWindow(0).copy(rect)
+            finally:
+                self.showNormal()
+                self.activateWindow()
+            self._flame_ocr_region(pix)
+        QTimer.singleShot(300, grab)
+
+    # ── Full scan: every equipped item, one after another ──
+    def _full_scan_start(self):
+        if self.flame_char_combo.currentData() is None:
+            return
+        slots = self._flame_setup()["slots"]
+        queue = [sl for sl in FLAME_SLOTS if slots.get(sl, {}).get("item")]
+        if not queue:
+            self.flame_scan_status.setText("Nothing equipped yet — pick items or use 📷 Scan equip window first.")
+            return
+        self._full = {"queue": queue, "i": 0, "done": [], "skipped": [], "last": None, "same": 0}
+        where = self._scan_area_now()
+        if where is not None:  # area remembered from last time: start right away
+            self._full_scan_begin(where[1], where[0])
+            return
+        self.flame_scan_status.setText("Full scan: drag a box around the Bonus Stat window once (Esc to cancel)…")
+        self._flame_scan_mode = "full"
+        self.showMinimized()
+        QTimer.singleShot(350, self._flame_grab_screen)
+
+    def _full_scan_begin(self, rect, screen):
+        try:
+            self._full_scan_begin_inner(rect, screen)
+        except Exception as e:
+            self._full = None
+            self.showNormal()
+            self.flame_scan_status.setText(f"Full scan couldn't start: {e}")
+
+    def _full_scan_begin_inner(self, rect, screen):
+        self.showMinimized()  # stay out of the way; the small progress window does the talking
+        f = self._full
+        f["rect"], f["screen"] = rect, screen
+        _fetch_class_icons(self._flame_setup()["job"])
+        panel = QWidget(None, Qt.WindowType.Tool | Qt.WindowType.WindowStaysOnTopHint)
+        panel.setWindowTitle("BossTracker — Full flame scan")
+        panel.setStyleSheet("QWidget { background-color: #1a1c20; color: #e0e0e0; font-size: 12px; }"
+                            "QPushButton { background-color: #2a2a2a; border: 1px solid #3a3a3a; border-radius: 4px;"
+                            " padding: 4px 10px; } QPushButton:hover { background-color: #e67e22; }")
+        pl = QVBoxLayout(panel)
+        top = QHBoxLayout()
+        f["icon"] = QLabel()
+        f["icon"].setFixedSize(72, 72)
+        f["icon"].setAlignment(Qt.AlignmentFlag.AlignCenter)
+        f["icon"].setStyleSheet("border: 2px solid #e67e22; border-radius: 8px; background-color: #23262b;")
+        top.addWidget(f["icon"])
+        f["now"] = QLabel("")
+        f["now"].setWordWrap(True)
+        f["now"].setStyleSheet("font-size: 13px; font-weight: bold; color: #f0c040;")
+        top.addWidget(f["now"], 1)
+        pl.addLayout(top)
+        f["list"] = QLabel("")
+        f["list"].setTextFormat(Qt.TextFormat.RichText)
+        pl.addWidget(f["list"])
+        br = QHBoxLayout()
+        skip, stop = QPushButton("Skip this item"), QPushButton("Stop")
+        skip.clicked.connect(lambda _c: self._full_scan_next(skipped=True))
+        stop.clicked.connect(lambda _c: self._full_scan_finish(stopped=True))
+        br.addWidget(skip)
+        br.addWidget(stop)
+        pl.addLayout(br)
+        panel.resize(340, 150 + 18 * len(f["queue"]))
+        g = screen.geometry()
+        panel.move(g.x() + g.width() - panel.width() - 30, g.y() + 60)
+        panel.closeEvent = lambda e: (e.accept(), self._full_scan_finish(stopped=True) if self._full else None)
+        f["panel"] = panel
+        panel.show()
+        self._full_scan_show()
+        f["timer"] = QTimer(self)
+        f["timer"].setSingleShot(True)
+        f["timer"].timeout.connect(self._full_scan_poll)
+        f["timer"].start(600)
+
+    def _full_scan_show(self, note=""):
+        f = self._full
+        rows = []
+        for k, sl in enumerate(f["queue"]):
+            mark = ("<span style='color:#2ecc71'>✓</span>" if sl in f["done"] else
+                    "<span style='color:#e74c3c'>–</span>" if sl in f["skipped"] else
+                    "<span style='color:#f0c040'>▶</span>" if k == f["i"] else "<span style='color:#666'>·</span>")
+            item = self._flame_setup()["slots"][sl]["item"]
+            style = "color:#ffffff;font-weight:bold" if k == f["i"] else "color:#aaaaaa"
+            rows.append(f"{mark} <span style='{style}'>{sl}: {item}</span>")
+        f["list"].setText("<br>".join(rows))
+        if f["i"] < len(f["queue"]):
+            sl = f["queue"][f["i"]]
+            path = _flame_display_icon(self._flame_setup()["slots"][sl]["item"], self._flame_setup()["job"])
+            f["icon"].setPixmap(_scaled_pixmap(path, 60) if path else QPixmap())
+            f["now"].setText(f"{f['i'] + 1}/{len(f['queue'])} — put your {sl} "
+                             f"({self._flame_setup()['slots'][sl]['item']}) in the Bonus Stat window" + (f"\n{note}" if note else ""))
+
+    def _full_scan_poll(self):
+        try:
+            self._full_scan_poll_inner()
+        except Exception as e:  # never leave the user stuck with a minimised app and a dead progress window
+            if self._full:
+                self._full_scan_show(f"Problem reading the screen: {e}")
+                self._full["timer"].start(1500)
+
+    def _full_scan_poll_inner(self):
+        f = self._full
+        if not f or f["i"] >= len(f["queue"]):
+            return
+        slot = f["queue"][f["i"]]
+        st = self._flame_setup()
+        card = st["slots"][slot]
+        item = card["item"]
+        rgb = _qpixmap_to_rgb(f["screen"].grabWindow(0).copy(f["rect"]))
+        refs = [r for r in _flame_icon_refs(st["job"]) if r[0] == item]
+        if refs and _icon_match_mse(rgb, refs) < 500:
+            weapon = slot == "Weapon"
+            flame, _n, _u = _read_flame_window(rgb, _flame_item_level(slot, item), weapon, card.get("base_att", 0) if weapon else 0)
+            if flame:
+                # accept once the same reading shows up twice (the window may still be animating the first time)
+                f["same"] = f["same"] + 1 if flame == f["last"] else 1
+                f["last"] = flame
+                if f["same"] >= 2 and (len(flame) == 4 or f["same"] >= 3):
+                    card["flame"] = flame
+                    self.save_data()
+                    f["done"].append(slot)
+                    self._full_scan_next()
+                    return
+                self._full_scan_show("Reading the flame…")
+        else:
+            f["last"], f["same"] = None, 0
+            self._full_scan_show("Waiting for it to show up…")
+        f["timer"].start(700)
+
+    def _full_scan_next(self, skipped=False):
+        f = self._full
+        if not f:
+            return
+        if skipped and f["i"] < len(f["queue"]):
+            f["skipped"].append(f["queue"][f["i"]])
+        f["i"] += 1
+        f["last"], f["same"] = None, 0
+        if f["i"] >= len(f["queue"]):
+            self._full_scan_finish()
+            return
+        self._full_scan_show()
+        f["timer"].start(700)
+
+    def _full_scan_finish(self, stopped=False):
+        f, self._full = self._full, None
+        if not f:
+            return
+        if f.get("timer"):
+            f["timer"].stop()
+        if f.get("panel"):
+            f["panel"].closeEvent = lambda e: e.accept()
+            f["panel"].close()
+        self.showNormal()
+        self.activateWindow()
+        self._flame_refresh()
+        self.flame_scan_status.setText(("Full scan stopped. " if stopped else "Full scan done. ")
+                                       + f"Read {len(f['done'])} of {len(f['queue'])} flames"
+                                       + (f" (skipped: {', '.join(f['skipped'])})." if f["skipped"] else "."))
+
+    def _flame_ocr_region(self, pix):
+        slot = self._flame_slot
+        if slot is None:
+            return
+        card = self._flame_card()
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        self.flame_ocr_status.setText("Reading the flame…")
+        QApplication.processEvents()
+        try:
+            rgb = _qpixmap_to_rgb(pix)
+            # item: the name in the window if it's one of this slot's items, else the card's current item
+            first = _read_flame_window(rgb, 0)
+            names = [n.lower() for n in (first[1] if first[0] is not None else [])]
+            item = next((it for it, _lv in FLAME_ITEMS[slot] for n in names
+                         if it.lower() in n or (len(n) >= 6 and n in it.lower())), "")
+            if not item and slot == "Weapon":  # "Destiny Bladecaster" -> Destiny Weapon (game names are per weapon type)
+                item = next((it for it, _lv in FLAME_ITEMS[slot] for n in names
+                             if n.startswith(it.rsplit(" ", 1)[0].lower())), "")
+            item = item or card.get("item", "")
+            if not item:
+                self.flame_ocr_status.setText(f"Pick the {slot} item first (the window's item name wasn't recognised).")
+                return
+            weapon = slot == "Weapon"
+            flame, _names, unknown = _read_flame_window(rgb, _flame_item_level(slot, item), weapon,
+                                                        card.get("base_att", 0) if weapon else 0)
+        finally:
+            QApplication.restoreOverrideCursor()
+        if flame is None:
+            self.flame_ocr_status.setText("Windows text recognition isn't available on this PC.")
+            return
+        if not flame:
+            self.flame_ocr_status.setText("No flame lines found — make sure Details is ON and the whole list is in the box.")
+            return
+        if card.get("item") != item:
+            card["item"] = item
+        card["flame"] = flame
+        self.save_data()
+        self._flame_refresh()
+        msg = f"Read {len(flame)} line{'s' if len(flame) != 1 else ''} for {item}."
+        if len(flame) != 4:
+            msg += " Boss items have 4 — fix the missing one in the table."
+        if unknown:
+            msg += f" Couldn't place: {'; '.join(unknown[:3])}."
+            if slot == "Weapon" and not card.get("base_att"):
+                msg += " Fill in the weapon's base ATT and scan again for the ATT line."
+        self.flame_ocr_status.setText(msg)
+
+    def _flame_setup(self, cid=None):
+        cid = self.flame_char_combo.currentData() if cid is None else cid
+        return self.char_flame_setups.setdefault(cid, {"job": "Hero", "weights": list(FLAME_DEFAULT_WEIGHTS),
+                                                       "slots": {}})
+
+    def update_flame_page(self):
+        cur = self.flame_char_combo.currentData()
+        self._flame_loading = True
+        self.flame_char_combo.clear()
+        for c in self.characters:
+            self.flame_char_combo.addItem(c["name"] + (" (retired)" if c.get("retired") else ""), c["id"])
+        i = self.flame_char_combo.findData(cur)
+        self.flame_char_combo.setCurrentIndex(max(i, 0))
+        self._flame_loading = False
+        self._flame_load_char()
+
+    def _flame_load_char(self):
+        if self._flame_loading or self.flame_char_combo.currentData() is None:
+            return
+        st = self._flame_setup()
+        self._flame_loading = True
+        self.flame_job_combo.setCurrentText(st["job"])
+        for sp, v in zip(self.flame_weight_spins, st["weights"]):
+            sp.setValue(v)
+        self._flame_loading = False
+        self._flame_load_att()
+        self._flame_refresh()
+
+    def _flame_card(self, target=None, slot=None):
+        """Saved data of one card: the equipped item lives in slots[slot], the other item in slots[slot]["spare"]."""
+        s = self._flame_setup()["slots"].setdefault(slot or self._flame_slot, {})
+        return s if (target or self._flame_target) == "eq" else s.setdefault("spare", {})
+
+    def _flame_load_att(self):
+        self._flame_loading = True
+        self.flame_att_spin.setValue(self._flame_card(slot="Weapon").get("base_att", 0) if self._flame_slot == "Weapon" else 0)
+        self._flame_loading = False
+
+    def _flame_select_slot(self, slot):
+        if slot == self._flame_slot:  # clicking the selected slot again goes back to the overview
+            slot = None
+        self._flame_slot, self._flame_target = slot, "eq"  # (Weapon has only the Equipped card)
+        self._flame_load_att()
+        self._flame_refresh()
+
+    def _flame_select_target(self, target):
+        self._flame_target = "eq" if self._flame_slot in FLAME_SINGLE_CARD else target
+        self._flame_load_att()
+        self._flame_refresh()
+
+    def _flame_swap(self):
+        """Equip the other item: swap item, flame and base ATT between the two cards."""
+        eq, spare = self._flame_card("eq"), self._flame_card("spare")
+        if not spare.get("item"):
+            return
+        for k in ("item", "flame", "base_att"):
+            eq[k], spare[k] = spare.get(k, {} if k == "flame" else ("" if k == "item" else 0)), \
+                eq.get(k, {} if k == "flame" else ("" if k == "item" else 0))
+        self._flame_target = "eq"
+        self._flame_load_att()
+        self.save_data()
+        self._flame_refresh()
+
+    def _flame_changed(self):
+        """Copy job, weights and weapon base ATT into the character's saved setup, save, redraw."""
+        if self._flame_loading or self.flame_char_combo.currentData() is None:
+            return
+        st = self._flame_setup()
+        st["job"] = self.flame_job_combo.currentText()
+        st["weights"] = [sp.value() for sp in self.flame_weight_spins]
+        if self._flame_slot == "Weapon":
+            self._flame_card()["base_att"] = self.flame_att_spin.value()
+        self.save_data()
+        self._flame_refresh()
+
+    def _flame_pick_item(self, slot, target="eq"):
+        """Item list for one card of a slot. Picking a different item clears that card's flame."""
+        if slot != self._flame_slot or target != self._flame_target:
+            self._flame_slot, self._flame_target = slot, target
+            self._flame_load_att()
+        self._flame_refresh()
+        if self.flame_char_combo.currentData() is None:
+            return
+        menu = QMenu(self)
+        menu.setStyleSheet("QMenu { background-color: #1c1c1c; color: #e0e0e0; border: 1px solid #3a3a3a; }"
+                           "QMenu::item { padding: 6px 18px; } QMenu::item:selected { background-color: #e67e22; }")
+        menu.addAction("— None —").setData("")
+        for name, lv in FLAME_ITEMS[slot]:
+            path = _flame_display_icon(name, self._flame_setup()["job"])
+            act = menu.addAction(f"{name}    Lv. {lv}")
+            act.setData(name)
+            if path:
+                act.setIcon(QIcon(_scaled_pixmap(path, 32)))
+        from PyQt6.QtGui import QCursor
+        chosen = menu.exec(QCursor.pos())
+        if chosen is not None:
+            s = self._flame_card(target, slot)
+            if s.get("item", "") != chosen.data():
+                s["item"] = chosen.data()
+                s["flame"] = {}
+                self.save_data()
+        self._flame_refresh()
+
+    def _flame_cell_clicked(self, row, col):
+        if not 1 <= col <= len(FLAME_TIERS) or self.flame_char_combo.currentData() is None or self._flame_slot is None:
+            return
+        s = self._flame_card()
+        if not s.get("item"):
+            return
+        stat = self.flame_table.item(row, 0).text()
+        flame = s.setdefault("flame", {})
+        tier = FLAME_TIERS[col - 1]
+        if flame.get(stat) == tier:
+            flame.pop(stat)
+        else:
+            flame[stat] = tier
+        self.save_data()
+        self._flame_refresh()
+
+    def _flame_prefetch_icons(self, job):
+        if getattr(self, "_icon_thread", None) is not None and self._icon_thread.isRunning():
+            return
+        if all(_cached_icon(iid) for _i, iid, _t in _flame_class_icon_ids(job)):
+            return
+        self._icon_thread = _IconFetchThread(job, self)
+        self._icon_thread.done.connect(self._flame_refresh)
+        self._icon_thread.start()
+
+    def _flame_refresh(self):
+        if self.flame_char_combo.currentData() is None:
+            self.flame_calc_title.setText("Add a character on the main page first.")
+            return
+        st = self._flame_setup()
+        self._flame_prefetch_icons(st["job"])
+        weights = _flame_weights(st["job"], *st["weights"])
+        main, sec, _m = FLAME_JOBS[st["job"]]
+        self.flame_stats_lbl.setText(f"Main: {'/'.join(main)}" + (f"   Secondary: {'/'.join(sec)}" if sec else ""))
+        base_att = st["slots"].get("Weapon", {}).get("base_att", 0)  # equipped weapon (for the tiles)
+        for slot, b in self.flame_slot_btns.items():
+            s = st["slots"].get(slot, {})
+            item = s.get("item", "")
+            level = _flame_item_level(slot, item)
+            path = _flame_display_icon(item, st["job"])
+            b.setIcon(QIcon(_scaled_pixmap(path, 44)) if path else QIcon())
+            short = _FLAME_SLOT_SHORT.get(slot, slot.upper())
+            b.setText("" if path else (item[:14] if item else short))
+            if item:
+                sc = _flame_score(s.get("flame", {}), level, weights, base_att, slot == "Weapon")
+                b.setToolTip(f"{slot}: {item} (Lv. {level})" + (f"\nFlame score: {sc:g}" if s.get("flame") else "\nNo flame entered"))
+            else:
+                b.setToolTip(f"{slot}: empty — click to pick an item")
+            b.setStyleSheet(self._FLAME_SLOT_CSS.format(
+                b="2px solid #e67e22" if slot == self._flame_slot else "1px solid #3a3a3a"))
+
+        slot = self._flame_slot
+        overview = slot is None
+        self.flame_cards_box.setVisible(not overview)
+        self.flame_overview.setVisible(overview)
+        self._flame_side.setFixedWidth(720 if overview else 350)
+        for wdg in (self.flame_table, self.flame_ocr_btn, self.flame_ocr_status):
+            wdg.setVisible(not overview)
+        if overview:
+            self.flame_side_title.setText("What to flame next")
+            self.flame_att_lbl.setVisible(False)
+            self.flame_att_spin.setVisible(False)
+            self.flame_result_lbl.setVisible(False)
+            self.flame_calc_title.setText("Click a slot in the equip window to see its items and edit a flame.")
+            self._flame_fill_overview(st, weights)
+            return
+        weapon = slot == "Weapon"
+        self.flame_att_lbl.setVisible(weapon)
+        self.flame_att_spin.setVisible(weapon)
+        self.flame_ocr_btn.setToolTip("Open the item's Bonus Stat window in MapleStory with Details ON, click this, "
+                                      "then drag a box around the window (only the first time — it remembers where). Fills this card's flame."
+                                      + (" The ATT line needs the weapon's base ATT filled in." if weapon else ""))
+        single = slot in FLAME_SINGLE_CARD  # weapon / medal / pocket: just the equipped one
+        self.flame_cards["spare"]["frame"].setVisible(not single)
+        if single:
+            self._flame_target = "eq"
+
+        # side panel: the slot's equipped item and the other item
+        self.flame_side_title.setText(slot)
+        scores = {}
+        for target, w in self.flame_cards.items():
+            c = st["slots"].get(slot, {}) if target == "eq" else st["slots"].get(slot, {}).get("spare", {})
+            it, lv = c.get("item", ""), _flame_item_level(slot, c.get("item", ""))
+            p = _flame_display_icon(it, st["job"]) if it else None
+            w["icon"].setPixmap(_scaled_pixmap(p, 44) if p else QPixmap())
+            w["name"].setText(it or "(empty)")
+            if it:
+                sc = _flame_score(c.get("flame", {}), lv, weights, c.get("base_att", 0), weapon)
+                scores[target] = sc
+                txt = f"Lv. {lv} · " + (f"flame score <b style='color:#f0c040'>{sc:g}</b>" if c.get("flame") else "no flame entered")
+                if c.get("flame"):  # full totals, mixed lines merged into each stat (STR+DEX 40 -> STR +40, DEX +40)
+                    txt += f"<br><span style='color:#7fd4ff'>{_flame_totals(c['flame'], lv, c.get('base_att', 0), weapon)}</span>"
+            else:
+                txt = "Click <b>Change item</b> to pick one" if target == "spare" else "Nothing equipped"
+            w["info"].setText(txt)
+            sel = target == self._flame_target
+            w["frame"].setStyleSheet("QFrame#flameCard { background-color: %s; border: %s; border-radius: 8px; }"
+                                     % ("#262a30" if sel else "#202328", "2px solid #e67e22" if sel else "1px solid #3a3f47"))
+            if w["equip"] is not None:
+                w["equip"].setEnabled(bool(it))
+        if "eq" in scores and "spare" in scores:
+            d = scores["spare"] - scores["eq"]
+            col = "#2ecc71" if d > 0 else "#e74c3c" if d < 0 else "#aaaaaa"
+            self.flame_cards["spare"]["info"].setText(self.flame_cards["spare"]["info"].text()
+                                                      + f"<br><b style='color:{col}'>{d:+g}</b> vs equipped")
+
+        s = self._flame_card()
+        item = s.get("item", "")
+        level = _flame_item_level(slot, item)
+        flame = s.get("flame", {})
+        base_att = s.get("base_att", 0) if weapon else 0
+        which = "Equipped" if self._flame_target == "eq" else "Other item"
+        self.flame_calc_title.setText(f"{slot} · {which}: {item}  (Lv. {level})" if item
+                                      else f"{slot} · {which}: pick an item in the panel above")
+        lines = FLAME_LINES_WEAPON if weapon else FLAME_LINES_ARMOR
+        t = self.flame_table
+        t.setRowCount(len(lines))
+        for r, stat in enumerate(lines):
+            t.setItem(r, 0, QTableWidgetItem(stat))
+            for c, tier in enumerate(FLAME_TIERS, start=1):
+                v = _flame_value(stat, tier, level, base_att, weapon) if item else ""
+                cell = QTableWidgetItem(f"{v}%" if item and stat.endswith("%") else str(v))
+                cell.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                if item and flame.get(stat) == tier:
+                    cell.setBackground(QColor("#e67e22"))
+                    cell.setForeground(QColor("white"))
+                t.setItem(r, c, cell)
+            wv = weights.get(stat, 0)
+            worth = QTableWidgetItem(f"×{wv:g}" if wv else "—")
+            worth.setForeground(QColor("#888888"))
+            t.setItem(r, len(FLAME_TIERS) + 1, worth)
+
+        self.flame_result_lbl.setVisible(bool(item))
+        if not item:
+            self.flame_result_lbl.setText("")
+            return
+        note = ("<br><span style='color:#e74c3c'>Enter the weapon's base ATT above for ATT lines to count.</span>"
+                if weapon and not base_att else "")
+        cur = _flame_score(flame, level, weights, base_att, weapon)
+        n = sum(1 for v in flame.values() if v)
+        warn = f" <span style='color:#e74c3c'>({n} lines picked — boss items have 4)</span>" if n != 4 else ""
+        parts = [f"<b>Your flame score: <span style='color:#f0c040'>{cur:g}</span></b> main stat · {n} lines{warn}"]
+        if flame:
+            parts.append(f"<b>Total stats:</b> <span style='color:#7fd4ff'>{_flame_totals(flame, level, base_att, weapon)}</span>")
+        for ftype in FLAME_TIER_PROBS:
+            p, avg, gain = _flame_beat_chance(cur, level, weights, ftype, base_att, weapon)
+            tries = f"~{1 / p:,.0f} flames on average" if p else "can't be beaten"
+            per_pt = f" · +{gain:.3g} score per flame (~{1 / gain:,.0f} flames per +1 score)" if gain else ""
+            parts.append(f"<b>{ftype}:</b> {p * 100:.3g}% chance to beat it ({tries}) · average roll {avg:.0f}{per_pt}")
+        self.flame_result_lbl.setText("<br>".join(parts) + note)
+
+    def _flame_fill_overview(self, st, weights):
+        """Icons of every item you have (equipped + other), highest chance to improve first, like whackybeanz."""
+        g = self.flame_overview_grid
+        while g.count():
+            w = g.takeAt(0).widget()
+            if w:
+                w.setParent(None)  # detach now so stale tiles never linger
+                w.deleteLater()
+        ftype = self._flame_overview_type
+        entries = []
+        for slot in FLAME_SLOTS:
+            s = st["slots"].get(slot, {})
+            for target, c in (("eq", s), ("spare", s.get("spare", {}))):
+                item = c.get("item", "")
+                if not item or (slot in FLAME_SINGLE_CARD and target == "spare"):
+                    continue
+                lv, weapon = _flame_item_level(slot, item), slot == "Weapon"
+                ba = c.get("base_att", 0) if weapon else 0
+                p = _flame_beat_chance(_flame_score(c.get("flame", {}), lv, weights, ba, weapon), lv, weights, ftype, ba, weapon)[0]
+                entries.append((p, slot, target, item))
+        if not entries:
+            lbl = QLabel("No items yet — click a slot or use 📷 Scan equip window.")
+            lbl.setStyleSheet("color: #888888; font-size: 12px;")
+            g.addWidget(lbl, 0, 0)
+            return
+        per_row = 7
+        for i, (p, slot, target, item) in enumerate(sorted(entries, key=lambda e: -e[0])):
+            r, c = divmod(i, per_row)
+            tile = QToolButton()
+            tile.setFixedSize(76, 76)
+            tile.setIconSize(QSize(56, 56))
+            path = _flame_display_icon(item, st["job"])
+            if path:
+                tile.setIcon(QIcon(_scaled_pixmap(path, 56)))
+            else:
+                tile.setText(item[:8])
+            eq = target == "eq"
+            tile.setToolTip(f"{slot} · {'Equipped' if eq else 'Other item'}: {item}\n"
+                            f"{p * 100:.3f}% chance one {self._flame_overview_type} improves it")
+            tile.setStyleSheet("QToolButton { background-color: #23262b; border: %s; border-radius: 6px; color: #aaaaaa;"
+                               " font-size: 9px; } QToolButton:hover { background-color: #30343b; }"
+                               % ("2px solid #e67e22" if eq else "1px solid #4a505a"))
+            tile.clicked.connect(lambda _c, s=slot, t=target: (self._flame_select_slot(s), self._flame_select_target(t)))
+            pct = QLabel(f"{p * 100:.3f}%")
+            pct.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            pct.setStyleSheet(f"color: {'#e0e0e0' if eq else '#9aa0aa'}; font-size: 13px; font-weight: bold;")
+            box = QWidget()
+            bl = QVBoxLayout(box)
+            bl.setContentsMargins(0, 0, 0, 0)
+            bl.setSpacing(2)
+            bl.addWidget(tile, alignment=Qt.AlignmentFlag.AlignHCenter)
+            bl.addWidget(pct)
+            g.addWidget(box, r, c * 2)
+            if c < per_row - 1 and i < len(entries) - 1:
+                arrow = QLabel("›")
+                arrow.setStyleSheet("color: #8a909a; font-size: 24px; font-weight: bold;")
+                g.addWidget(arrow, r, c * 2 + 1, alignment=Qt.AlignmentFlag.AlignVCenter)
 
     def build_boss_info_page(self):
         page = QWidget()
