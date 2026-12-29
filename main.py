@@ -28,7 +28,7 @@ from PyQt6.QtWidgets import (
     QGridLayout, QLabel, QScrollArea, QFrame, QPushButton, QInputDialog,
     QStackedWidget, QTableWidget, QTableWidgetItem, QHeaderView, QCalendarWidget,
     QDialog, QDialogButtonBox, QMessageBox, QTabWidget, QListWidget, QCheckBox,
-    QComboBox, QSpinBox, QLineEdit, QFileDialog, QPlainTextEdit, QProgressDialog, QDoubleSpinBox, QMenu, QToolButton
+    QComboBox, QSpinBox, QLineEdit, QFileDialog, QPlainTextEdit, QProgressDialog, QDoubleSpinBox, QMenu, QToolButton, QFormLayout
 )
 
 if getattr(sys, 'frozen', False):
@@ -44,7 +44,7 @@ _BM_PATH = os.path.join(BOSS_ASSETS_DIR, "BlackMage.png")
 _SEREN_PATH = os.path.join(BOSS_ASSETS_DIR, "Seren.png")
 SEREN_AUTO_COMPLETE_MAX_PARTY = 1  # Complete All / Mark Done only tick Seren off for parties this size or smaller
 NUM_WEEKS_TO_SHOW = 4
-APP_VERSION = "v1.44"
+APP_VERSION = "v1.45"
 GITHUB_REPO = "dusa97/BossTracker"
 _ASSET_DIRS = ("assets", "boss", "sources")
 
@@ -215,6 +215,19 @@ FLAME_TIER_PROBS = {
     "Abyssal Flame":  {5: 0.63, 6: 0.34, 7: 0.03},  # KMS official: 63/34/3 at tiers 3-5, +2 on boss items
 }
 FLAME_TIERS = (3, 4, 5, 6, 7)
+# Gollux gear isn't "flame-advantaged" boss gear (Nexon notice: same as Sweetwater/Terminus/Sengoku):
+# tiers are 2 lower and it rolls 1-4 lines (KMS official: 40/40/16/4%).
+FLAME_NONBOSS_TIERS = (1, 2, 3, 4, 5)
+FLAME_NONBOSS_LINES = {1: 0.40, 2: 0.40, 3: 0.16, 4: 0.04}
+
+
+def _flame_nonboss(item):
+    return "Gollux" in (item or "")
+
+
+def _flame_tiers(item):
+    """Tiers a flame can give this item (the calculator table's columns)."""
+    return FLAME_NONBOSS_TIERS if _flame_nonboss(item) else FLAME_TIERS
 # Values follow StrategyWiki "MapleStory/Bonus Stats" (flame-advantage tables).
 _PURE = ("STR", "DEX", "INT", "LUK")
 _MIXED = tuple(f"{a}+{b}" for i, a in enumerate(_PURE) for b in _PURE[i + 1:])
@@ -242,6 +255,12 @@ FLAME_SLOTS = ("Hat", "Face Accessory", "Eye Accessory", "Earrings",
                "Top / Overall", "Bottom", "Shoes", "Gloves",
                "Cape", "Belt", "Pendant 1", "Pendant 2",
                "Weapon", "Pocket Item", "Medal")  # equip-window order
+# full-scan walk through the equip window: left accessory column down, Belt/Pocket, Weapon,
+# then the right side column by column, so each next item sits next to the last one
+FLAME_SCAN_ORDER = ("Face Accessory", "Eye Accessory", "Earrings", "Pendant 2", "Pendant 1",
+                    "Belt", "Pocket Item", "Weapon",
+                    "Hat", "Top / Overall", "Bottom", "Cape", "Gloves", "Shoes", "Medal")
+assert sorted(FLAME_SCAN_ORDER) == sorted(FLAME_SLOTS)
 _PENDANTS = [("Oath of Death", 250), ("Source of Suffering", 160), ("Superior Gollux Pendant", 150),
              ("Daybreak Pendant", 140), ("Dominator Pendant", 140), ("Reinforced Gollux Pendant", 140)]
 _ESA = (("Eternal", 250), ("Arcane Umbra", 200), ("Absolab", 160))
@@ -455,6 +474,37 @@ def _fetch_class_icons(job, progress=None):
     return sum(1 for iid in todo if not _cached_icon(iid))
 
 
+def _weapon_base_att(item, job):
+    """Base ATT (MATT for mage weapons) of this job's version of a weapon, from maplestory.io item data;
+    cached in icons/weapon_att.json. None if unknown or offline."""
+    want = FLAME_JOB_WEAPON.get(job, "")
+    ids = [iid for it, iid, tag in _flame_class_icon_ids(job) if it == item and (not want or tag == want)]
+    if not ids:
+        return None
+    path = os.path.join(_ICON_CACHE, "weapon_att.json")
+    try:
+        with open(path, encoding="utf-8") as f:
+            cache = json.load(f)
+    except (OSError, ValueError):
+        cache = {}
+    iid = ids[0]
+    if iid not in cache:
+        try:
+            req = urllib.request.Request(f"https://maplestory.io/api/GMS/270/item/{iid}", headers={"User-Agent": "BossTracker"})
+            with urllib.request.urlopen(req, timeout=10) as r:
+                meta = json.load(r).get("metaInfo", {})
+        except (OSError, ValueError):
+            return None
+        cache[iid] = max(int(meta.get("incPAD", 0) or 0), int(meta.get("incMAD", 0) or 0))
+        try:
+            os.makedirs(_ICON_CACHE, exist_ok=True)
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(cache, f)
+        except OSError:
+            pass
+    return cache[iid] or None
+
+
 def _flame_display_icon(item, job):
     """This job's version of the item (e.g. Eternal Mage Hat for a mage, Bladecaster for Adele) if it's cached,
     otherwise the bundled picture."""
@@ -550,6 +600,46 @@ def _scan_equip_items(shot, job, progress=None):
     for slot, (_y, item) in zip(("Pendant 2", "Pendant 1"), sorted(pendants)):  # Pendant 2 sits above Pendant 1
         out[slot] = item
     return out
+
+
+# in-game window box around its yellow title, measured on screenshots at 100% UI size: (dx, dy, w, h).
+# Bonus Stat: just the item icon, its name and the Bonus Stats lines (stops above "Combat Power Change").
+_GAME_WINDOW_BOX = {"bonus": (-10, -10, 414, 410), "equip": (-12, -10, 365, 435)}
+
+
+def _details_on(rgb):
+    """Is the "Details" toggle on in a Bonus Stat box found by _find_game_window? (off = no tier badges)"""
+    a = rgb[260:300, 300:].astype(np.int16)
+    return int(((a[..., 0] > 150) & (a[..., 1] > 180) & (a[..., 2] < 80)).sum()) > 50
+
+
+@functools.lru_cache(maxsize=1)
+def _title_refs():
+    return {k: np.asarray(Image.open(os.path.join(ITEMS_ASSETS_DIR, "flame", f"title_{k}.png")).convert("L")) > 127
+            for k in _GAME_WINDOW_BOX}
+
+
+def _find_game_window(rgb, which):
+    """(x, y, w, h) of the in-game Bonus Stat ("bonus") or equipment ("equip") window in an RGB screenshot,
+    found by the yellow title text; None if it isn't there."""
+    t = _title_refs()[which].astype(np.float32)
+    a = rgb.astype(np.int16)
+    yel = ((a[..., 0] > 170) & (a[..., 1] > 170) & (a[..., 2] < 110)).astype(np.float32)
+    H, W = yel.shape
+    h, w = t.shape
+    if h > H or w > W:
+        return None
+    Hp, Wp = 1 << (H + 64).bit_length(), 1 << (W + 64).bit_length()
+    hit = np.fft.irfft2(np.fft.rfft2(yel, (Hp, Wp)) * np.conj(np.fft.rfft2(t, (Hp, Wp))), (Hp, Wp))[:H - h + 1, :W - w + 1]
+    ii = np.pad(yel.cumsum(0).cumsum(1), ((1, 0), (1, 0)))  # integral image: yellow pixels per template-sized box
+    allp = ii[h:, w:] - ii[:-h, w:] - ii[h:, :-w] + ii[:-h, :-w]
+    score = (2 * hit - allp) / t.sum()  # title pixels hit minus stray yellow: 1.0 = exact, other windows ~0.1
+    y, x = np.unravel_index(np.argmax(score), score.shape)
+    if score[y, x] < 0.8:
+        return None
+    dx, dy, bw, bh = _GAME_WINDOW_BOX[which]
+    x0, y0 = max(0, int(x) + dx), max(0, int(y) + dy)
+    return x0, y0, min(bw, W - x0), min(bh, H - y0)
 
 
 def _maple_window_center():
@@ -910,27 +1000,34 @@ def _flame_score(flame, level, weights, base_att=0, weapon=False):
 
 
 @functools.lru_cache(maxsize=16)
-def _flame_score_dist(level, weapon, base_att, weights_key, flame_type):
+def _flame_score_dist(level, weapon, base_att, weights_key, flame_type, nonboss=False):
     """Exact distribution of the flame score for one reroll: (sorted unique scores, their probabilities).
     ponytail: assumes every line type is equally likely to be picked (KMS line weights not public)."""
     w = dict(weights_key)
     probs = FLAME_TIER_PROBS[flame_type]
+    if nonboss:
+        probs = {t - 2: p for t, p in probs.items()}
     tiers = list(probs)
+    p = np.array([probs[t] for t in tiers])
     lines = FLAME_LINES_WEAPON if weapon else FLAME_LINES_ARMOR
     s = np.array([[_flame_value(st, t, level, base_att, weapon) * w.get(st, 0) for t in tiers] for st in lines])
-    c = np.array(list(itertools.combinations(range(len(lines)), 4)))
-    tot = (s[c[:, 0]][:, :, None, None, None] + s[c[:, 1]][:, None, :, None, None]
-           + s[c[:, 2]][:, None, None, :, None] + s[c[:, 3]][:, None, None, None, :]).ravel()
-    p = np.array([probs[t] for t in tiers])
-    pr = np.tile(np.einsum("i,j,k,l->ijkl", p, p, p, p).ravel(), len(c)) / len(c)
-    uniq, inv = np.unique(np.round(tot, 6), return_inverse=True)
-    return uniq, np.bincount(inv, weights=pr)
+    tots, prs = [], []
+    for k, pk in (FLAME_NONBOSS_LINES if nonboss else {4: 1.0}).items():
+        c = np.array(list(itertools.combinations(range(len(lines)), k)))
+        tot, pr = np.zeros((len(c), 1)), np.ones(1)
+        for j in range(k):  # add one line at a time: every tier of every line in the combination
+            tot = (tot[:, :, None] + s[c[:, j]][:, None, :]).reshape(len(c), -1)
+            pr = np.outer(pr, p).ravel()
+        tots.append(tot.ravel())
+        prs.append(np.tile(pr, len(c)) * pk / len(c))
+    uniq, inv = np.unique(np.round(np.concatenate(tots), 6), return_inverse=True)
+    return uniq, np.bincount(inv, weights=np.concatenate(prs))
 
 
-def _flame_beat_chance(cur, level, weights, flame_type, base_att=0, weapon=False):
+def _flame_beat_chance(cur, level, weights, flame_type, base_att=0, weapon=False, nonboss=False):
     """(chance one reroll scores higher than `cur`, average reroll score, expected score gained per flame
     when you only keep better results — mafhcow's E[gain])."""
-    scores, pr = _flame_score_dist(level, weapon, base_att, tuple(sorted(weights.items())), flame_type)
+    scores, pr = _flame_score_dist(level, weapon, base_att, tuple(sorted(weights.items())), flame_type, nonboss)
     better = scores > cur + 1e-6
     return float(pr[better].sum()), float((scores * pr).sum()), float(((scores - cur) * pr)[better].sum())
 
@@ -1576,6 +1673,12 @@ class CharacterProfileCard(QFrame):
         name_lbl.setToolTip(char_data["name"])
         name_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         layout.addWidget(name_lbl)
+        if char_data.get("job"):
+            job_lbl = QLabel(char_data["job"])
+            job_lbl.setStyleSheet("color: #e67e22; font-size: 11px; background: transparent; border: none;")
+            job_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            job_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+            layout.addWidget(job_lbl)
 
         # Boss checkmarks (Black Mage, Seren) get their own row so they never squeeze the name.
         name_row = QHBoxLayout()
@@ -1626,7 +1729,8 @@ class CharacterProfileCard(QFrame):
         btn_row = QHBoxLayout()
         btn_row.setSpacing(4)
 
-        btn_rename = QPushButton("Rename")
+        btn_rename = QPushButton("Edit")
+        btn_rename.setToolTip("Change the name or class")
         btn_rename.setStyleSheet(
             "QPushButton { background-color: #1a3a5a; color: #66aaff; border-radius: 3px; padding: 2px 6px; font-size: 11px; border: none; }"
             "QPushButton:hover { background-color: #1f5080; color: white; }")
@@ -2098,6 +2202,49 @@ def _count_star_icons(pixmap: QPixmap, band_frac: float = 0.10, min_area: int = 
                 if area >= min_area:
                     count += 1
     return count if count > 0 else None
+
+
+class _ScanBox(QWidget):
+    """Coloured square drawn just outside the area a scan looks at, with a label above it (click-through):
+    blue while searching, orange on the window being read, red where nothing was found."""
+
+    def __init__(self):
+        super().__init__(None, Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint
+                         | Qt.WindowType.Tool | Qt.WindowType.WindowTransparentForInput)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+        self._color, self._text = "#e67e22", ""
+        self.timer = QTimer(self)
+        self.timer.setSingleShot(True)
+        self.timer.timeout.connect(self.hide)
+
+    def place(self, screen, rect, color="#e67e22", text=""):
+        """rect is in `screen`'s screenshot pixels; the border sits outside it so it's never in the capture."""
+        g, d = screen.geometry(), screen.devicePixelRatio() or 1.0
+        self._color, self._text = color, text
+        want = QRect(int(g.x() + rect.x() / d) - 5, int(g.y() + rect.y() / d) - 27,
+                     int(rect.width() / d) + 10, int(rect.height() / d) + 32)
+        self.setGeometry(want.intersected(QRect(g.x(), g.y(), g.width(), g.height())))
+        self.show()
+        self.raise_()
+        self.update()
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        pen = QPen(QColor(self._color))
+        pen.setWidth(3)
+        p.setPen(pen)
+        box = self.rect().adjusted(1, 23, -2, -2) if self.height() > 40 else self.rect().adjusted(1, 1, -2, -2)
+        p.drawRect(box)
+        if self._text:
+            f = p.font()
+            f.setBold(True)
+            f.setPointSize(10)
+            p.setFont(f)
+            w = p.fontMetrics().horizontalAdvance(self._text) + 16
+            p.fillRect(QRect(box.x(), box.y() - 22, w, 22), QColor(self._color))
+            p.setPen(QColor("#ffffff"))
+            p.drawText(QRect(box.x(), box.y() - 22, w, 22), Qt.AlignmentFlag.AlignCenter, self._text)
 
 
 class _RegionCaptureOverlay(QWidget):
@@ -3649,6 +3796,15 @@ class BossTrackerApp(QMainWindow):
         layout.addWidget(title)
 
         versions = [
+            ("v1.45", "2026-12-29", [
+                "Flame Calculator: scans find the game windows by themselves — Scan equip window, Scan flame and Full scan look for the in-game window titles, so there's no box to drag. A blue square shows where it's searching, orange what it reads, red if nothing was found. Falls back to your saved area, then to dragging.",
+                "Scan flame / Full scan ask you to turn on \"Details\" in the Bonus Stat window when it's off (without it the tier of each line can't be read).",
+                "Full scan goes through your items in a fixed order around the equip window (left accessories, Belt, Pocket, Weapon, then the right side) instead of jumping across it.",
+                "Weapon base ATT (Magic ATT for mages) is filled in automatically when a scan finds your weapon, from the game data of your class's version.",
+                "Gollux items use their real (weaker) flame rules: tiers 1-5 and 1-4 lines, so their odds are much lower and the table shows Tier 1-5.",
+                "Characters have a class: pick it when adding one, change it with Edit on the card (the Rename button) or with Job in the Flame Calculator — both stay in step. The class shows under the name.",
+                "Flame Calculator shows your class's artwork in the middle of the equip window, and the page grows with the window when maximised.",
+            ]),
             ("v1.44", "2026-12-29", [
                 "Crystal prices checked against the in-game Intense Power Crystal list: fixed Hard Bellona (4.135B), Normal Bellona (1.7304B), Hard Seren (1,096,562,500), Chaos Guardian Angel Slime (600,578,125) and Normal Lotus (162,562,500). Everything else already matched.",
                 "Removed Cygnus, Pink Bean and Hard Hilla from the boss list (your old clears for them stay in the save file).",
@@ -5726,22 +5882,43 @@ class BossTrackerApp(QMainWindow):
             layout.addWidget(s_lbl)
         return widget
 
+    def _character_dialog(self, title, name="", job=None):
+        """(name, class or None) from a small Name + Class dialog; None if cancelled."""
+        dlg = QDialog(self)
+        dlg.setWindowTitle(title)
+        form = QFormLayout(dlg)
+        name_edit = QLineEdit(name)
+        job_combo = QComboBox()
+        job_combo.addItems(["— not set —"] + sorted(FLAME_JOBS))
+        if job in FLAME_JOBS:
+            job_combo.setCurrentText(job)
+        form.addRow("Name:", name_edit)
+        form.addRow("Class:", job_combo)
+        bb = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        bb.accepted.connect(dlg.accept)
+        bb.rejected.connect(dlg.reject)
+        form.addRow(bb)
+        if dlg.exec() != QDialog.DialogCode.Accepted or not name_edit.text().strip():
+            return None
+        return name_edit.text().strip(), (job_combo.currentText() if job_combo.currentIndex() else None)
+
     def add_character_dialog(self):
-        name, ok = QInputDialog.getText(self, "New Character", "Character Name:")
-        if ok and name:
+        res = self._character_dialog("New Character")
+        if res:
             self.char_id_counter += 1
-            self.characters.append({"id": self.char_id_counter, "name": name})
+            self.characters.append({"id": self.char_id_counter, "name": res[0], "job": res[1]})
             self.save_data()
             self.update_overview_calendar()
 
     def rename_character(self, char_id, current_name):
-        new_name, ok = QInputDialog.getText(self, "Rename Character", "New name:", text=current_name)
-        if not ok or not new_name.strip() or new_name.strip() == current_name:
+        """Edit button on a character card: name and class."""
+        c = next((c for c in self.characters if c["id"] == char_id), None)
+        if c is None:
             return
-        for c in self.characters:
-            if c["id"] == char_id:
-                c["name"] = new_name.strip()
-                break
+        res = self._character_dialog("Edit Character", c["name"], c.get("job"))
+        if not res:
+            return
+        c["name"], c["job"] = res
         self.save_data()
         self.update_overview_calendar()
 
@@ -7748,6 +7925,7 @@ class BossTrackerApp(QMainWindow):
         self.flame_job_combo.addItems(sorted(FLAME_JOBS))
         for w in (self.flame_char_combo, self.flame_job_combo):
             w.setStyleSheet(self._FLAME_COMBO_CSS)
+        self.flame_job_combo.setToolTip("The character's class — same as Edit on its card in the main tab")
         row.addWidget(small("Character:"))
         row.addWidget(self.flame_char_combo)
         row.addSpacing(16)
@@ -7797,7 +7975,7 @@ class BossTrackerApp(QMainWindow):
             " padding: 6px 14px; font-size: 12px; font-weight: bold; } QPushButton:hover { background-color: #d35400; }")
         self.flame_scan_btn.setToolTip("Open the Equipment window in MapleStory (100% scale), click this, "
                                        "then drag a box around the window.")
-        self.flame_scan_btn.clicked.connect(lambda _c: self._flame_start_scan("equip"))
+        self.flame_scan_btn.clicked.connect(lambda _c: self._flame_auto_scan("equip"))
         self.flame_scan_status = small("")
         scan_row.addWidget(self.flame_scan_btn)
         self.flame_full_btn = QPushButton("▶ Full scan (all flames)")
@@ -7814,12 +7992,12 @@ class BossTrackerApp(QMainWindow):
         grid = QGridLayout(win)
         grid.setContentsMargins(12, 12, 12, 12)
         grid.setSpacing(6)
-        self.flame_slot_btns = {}
+        self.flame_slot_btns, self._flame_spacers, self._flame_k = {}, [], 1.0
         for r, cells in enumerate(FLAME_EQUIP_GRID):
             for c, slot in enumerate(cells):
                 if slot == "~":
                     continue
-                if slot == "@":  # character portrait: name, job and the job's weapon
+                if slot == "@":  # character portrait: class artwork, name and job
                     por = QFrame()
                     por.setObjectName("flamePortrait")
                     por.setStyleSheet("QFrame#flamePortrait { background-color: qlineargradient(x1:0, y1:0, x2:0, y2:1,"
@@ -7846,12 +8024,14 @@ class BossTrackerApp(QMainWindow):
                 if slot is None:
                     spacer = QWidget()
                     spacer.setFixedSize(56, 56)
+                    self._flame_spacers.append(spacer)
                     spacer.setStyleSheet("background: transparent; border: none;")
                     grid.addWidget(spacer, r, c)
                     continue
                 b = QToolButton()
                 b.setFixedSize(56, 56)
                 b.setIconSize(QSize(44, 44))
+                self._flame_spacers.append(b)  # (resized together with the spacers)
                 if slot in FLAME_SLOTS:
                     b.clicked.connect(lambda _c, s=slot: self._flame_select_slot(s))
                     self.flame_slot_btns[slot] = b
@@ -8021,6 +8201,10 @@ class BossTrackerApp(QMainWindow):
         self._flame_scroll = sc
         QVBoxLayout(page).addWidget(sc)
         page.layout().setContentsMargins(0, 0, 0, 0)
+        def page_resized(e):
+            QWidget.resizeEvent(page, e)
+            self._flame_rescale(e.size().width())
+        page.resizeEvent = page_resized
         self._flame_idx = self.view_stack.count()
         self.view_stack.addWidget(page)
         self._tab_buttons[self._flame_idx] = self.tab_flame
@@ -8036,6 +8220,89 @@ class BossTrackerApp(QMainWindow):
             self.flame_scan_status.setText("Drag a box around your equip window (Esc to cancel)…")
         self.showMinimized()  # out of the screenshot, but the taskbar button stays
         QTimer.singleShot(350, self._flame_grab_screen)
+
+    def _find_on_screen(self, which):
+        """(screen, rect) of the in-game window, MapleStory's monitor first; None if it isn't showing."""
+        c = _maple_window_center()
+        first = _screen_for_physical_point(*c) if c else None
+        for screen in ([first] if first else []) + [s for s in QApplication.screens() if s is not first]:
+            r = _find_game_window(_qpixmap_to_rgb(screen.grabWindow(0)), which)
+            if r:
+                return screen, QRect(*r)
+        return None
+
+    def _show_scan_box(self, screen, rect, hold=False, color="#e67e22", text="Reading this window"):
+        if getattr(self, "_scan_box", None) is None:
+            self._scan_box = _ScanBox()
+        self._scan_box.place(screen, rect, color, text)
+        if hold:
+            self._scan_box.timer.stop()
+        else:
+            self._scan_box.timer.start(5000)
+
+    @staticmethod
+    def _maple_area():
+        """(screen, rect) of the MapleStory window in that screen's pixels, or None."""
+        mw = _maple_window_rect()
+        screen = _screen_for_physical_point((mw[0] + mw[2]) // 2, (mw[1] + mw[3]) // 2) if mw else None
+        if screen is None:
+            return None
+        g = screen.geometry()
+        return screen, QRect(mw[0] - g.x(), mw[1] - g.y(), mw[2] - mw[0], mw[3] - mw[1])
+
+    def _flame_auto_scan(self, mode):
+        """Find the game window by itself (equip window or Bonus Stat window); fall back to the remembered box,
+        then to dragging one."""
+        if self.flame_char_combo.currentData() is None or (mode == "flame" and self._flame_slot is None):
+            return
+        self._flame_scan_mode = mode
+        (self.flame_ocr_status if mode == "flame" else self.flame_scan_status).setText("Looking for the game window…")
+        self.showMinimized()  # out of the screenshot, but the taskbar button stays
+
+        def searching():
+            area = self._maple_area()
+            if area:  # blue box: where it's searching
+                self._show_scan_box(*area, hold=True, color="#3498db",
+                                    text="Looking for the " + ("equip window…" if mode == "equip" else "Bonus Stat window…"))
+            QTimer.singleShot(250, lambda: self._flame_auto_found(mode))
+        QTimer.singleShot(350, searching)
+
+    def _flame_auto_found(self, mode):
+        status = self.flame_ocr_status if mode == "flame" else self.flame_scan_status
+        try:
+            where = self._find_on_screen("equip" if mode == "equip" else "bonus")
+            auto = where is not None
+            if auto:
+                self._show_scan_box(*where, hold=mode == "full")
+            elif mode != "equip":
+                where = self._scan_area_now()  # the box remembered from last time
+            if where is None:
+                what = "equip window" if mode == "equip" else "Bonus Stat window"
+                status.setText(f"Couldn't find the {what} — drag a box around it (Esc to cancel)…")
+                area = self._maple_area()
+                if area:  # red box: searched here, nothing found
+                    self._show_scan_box(*area, hold=True, color="#e74c3c", text=f"No {what} found here")
+                QTimer.singleShot(1500, lambda: (self._scan_box.hide() if getattr(self, "_scan_box", None) else None,
+                                                 self._flame_grab_screen()))
+                return
+            if not auto:
+                self._show_scan_box(*where, hold=mode == "full", text="Reading the saved area")
+            screen, rect = where
+            if mode == "full":
+                self._save_scan_area(rect, screen)
+                self._full_scan_begin(rect, screen)
+                self._full and self._full.update(auto=auto)
+                return
+            pix = screen.grabWindow(0).copy(rect)
+            if auto and mode == "flame" and not _details_on(_qpixmap_to_rgb(pix)):
+                self.showNormal()
+                status.setText("Turn on \"Details\" in the Bonus Stat window (top right of Bonus Stats), then scan again.")
+                return
+        except Exception as e:
+            self.showNormal()
+            status.setText(f"Scan failed: {e}")
+            return
+        self._flame_scan_region(pix, where)
 
     def _flame_grab_screen(self):
         from PyQt6.QtGui import QCursor
@@ -8055,17 +8322,20 @@ class BossTrackerApp(QMainWindow):
         (self.flame_ocr_status if getattr(self, "_flame_scan_mode", "equip") == "flame"
          else self.flame_scan_status).setText("Scan cancelled.")
 
-    def _flame_scan_region(self, pix):
+    def _flame_scan_region(self, pix, where=None):
+        """where: (screen, rect) the picture came from; None = the box just dragged on the capture overlay."""
         self.showNormal()
         self.activateWindow()
         ov = getattr(self, "_capture_overlay", None)
-        if self._flame_scan_mode in ("flame", "full") and getattr(ov, "selected_rect", None) is not None:
-            self._save_scan_area(ov.selected_rect, ov.screen())
+        if where is None and getattr(ov, "selected_rect", None) is not None:
+            where = (ov.screen(), ov.selected_rect)
+        if self._flame_scan_mode in ("flame", "full") and where is not None:
+            self._save_scan_area(where[1], where[0])
         if self._flame_scan_mode == "flame":
             self._flame_ocr_region(pix)
             return
-        if self._flame_scan_mode == "full" and ov is not None:
-            self._full_scan_begin(ov.selected_rect, ov.screen())
+        if self._flame_scan_mode == "full" and where is not None:
+            self._full_scan_begin(where[1], where[0])
             return
         QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
         try:
@@ -8091,6 +8361,8 @@ class BossTrackerApp(QMainWindow):
             s = slots.setdefault(slot, {})
             if s.get("item") != item:
                 s["item"], s["flame"] = item, {}
+        if "Weapon" in found:
+            self._flame_fill_base_att(slots["Weapon"])
         self.save_data()
         self._flame_refresh()
         missing = [s for s in FLAME_SLOTS if s not in found]
@@ -8125,44 +8397,20 @@ class BossTrackerApp(QMainWindow):
         return screen, QRect(x - g.x(), y - g.y(), a["w"], a["h"])
 
     def _flame_quick_scan(self):
-        """Scan flame with the remembered area: no box to drag."""
-        if self._flame_slot is None:
-            return
-        where = self._scan_area_now()
-        if where is None:
-            self._flame_start_scan("flame")
-            return
-        self.flame_ocr_status.setText("Reading…")
-        self.showMinimized()  # out of the screenshot, but the taskbar button stays
-
-        def grab():
-            try:
-                screen, rect = where
-                pix = screen.grabWindow(0).copy(rect)
-            finally:
-                self.showNormal()
-                self.activateWindow()
-            self._flame_ocr_region(pix)
-        QTimer.singleShot(300, grab)
+        """Scan flame: finds the Bonus Stat window by itself — no box to drag."""
+        self._flame_auto_scan("flame")
 
     # ── Full scan: every equipped item, one after another ──
     def _full_scan_start(self):
         if self.flame_char_combo.currentData() is None:
             return
         slots = self._flame_setup()["slots"]
-        queue = [sl for sl in FLAME_SLOTS if slots.get(sl, {}).get("item")]
+        queue = [sl for sl in FLAME_SCAN_ORDER if slots.get(sl, {}).get("item")]
         if not queue:
             self.flame_scan_status.setText("Nothing equipped yet — pick items or use 📷 Scan equip window first.")
             return
         self._full = {"queue": queue, "i": 0, "done": [], "skipped": [], "last": None, "same": 0}
-        where = self._scan_area_now()
-        if where is not None:  # area remembered from last time: start right away
-            self._full_scan_begin(where[1], where[0])
-            return
-        self.flame_scan_status.setText("Full scan: drag a box around the Bonus Stat window once (Esc to cancel)…")
-        self._flame_scan_mode = "full"
-        self.showMinimized()
-        QTimer.singleShot(350, self._flame_grab_screen)
+        self._flame_auto_scan("full")
 
     def _full_scan_begin(self, rect, screen):
         try:
@@ -8251,9 +8499,27 @@ class BossTrackerApp(QMainWindow):
         card = st["slots"][slot]
         item = card["item"]
         rgb = _qpixmap_to_rgb(f["screen"].grabWindow(0).copy(f["rect"]))
+        if f.get("auto") and _find_game_window(rgb, "bonus") is None:  # window moved or closed: look for it again
+            where = self._find_on_screen("bonus")
+            if where is None:
+                f["last"], f["same"] = None, 0
+                self._full_scan_show("Open the Bonus Stat window…")
+                f["timer"].start(1000)
+                return
+            f["screen"], f["rect"] = where
+            self._show_scan_box(*where, hold=True)
+            rgb = _qpixmap_to_rgb(f["screen"].grabWindow(0).copy(f["rect"]))
+        if f.get("auto") and not _details_on(rgb):
+            f["last"], f["same"] = None, 0
+            self._full_scan_show("Turn on \"Details\" in the Bonus Stat window")
+            f["timer"].start(1000)
+            return
         refs = [r for r in _flame_icon_refs(st["job"]) if r[0] == item]
         if refs and _icon_match_mse(rgb, refs) < 500:
             weapon = slot == "Weapon"
+            if weapon and not f.get("att_done"):
+                f["att_done"] = True
+                self._flame_fill_base_att(card)
             flame, _n, _u = _read_flame_window(rgb, _flame_item_level(slot, item), weapon, card.get("base_att", 0) if weapon else 0)
             if flame:
                 # accept once the same reading shows up twice (the window may still be animating the first time)
@@ -8294,6 +8560,8 @@ class BossTrackerApp(QMainWindow):
         if f.get("panel"):
             f["panel"].closeEvent = lambda e: e.accept()
             f["panel"].close()
+        if getattr(self, "_scan_box", None) is not None:
+            self._scan_box.hide()
         self.showNormal()
         self.activateWindow()
         self._flame_refresh()
@@ -8324,6 +8592,8 @@ class BossTrackerApp(QMainWindow):
                 self.flame_ocr_status.setText(f"Pick the {slot} item first (the window's item name wasn't recognised).")
                 return
             weapon = slot == "Weapon"
+            if weapon:
+                self._flame_fill_base_att(card, item)
             flame, _names, unknown = _read_flame_window(rgb, _flame_item_level(slot, item), weapon,
                                                         card.get("base_att", 0) if weapon else 0)
         finally:
@@ -8348,10 +8618,38 @@ class BossTrackerApp(QMainWindow):
                 msg += " Fill in the weapon's base ATT at the top (step 1) and scan again for the ATT line."
         self.flame_ocr_status.setText(msg)
 
+    def _flame_fill_base_att(self, card, item=None):
+        """Set the weapon card's base ATT from the game data of this job's version of the weapon."""
+        att = _weapon_base_att(item or card.get("item", ""), self._flame_setup()["job"])
+        if att:
+            card["base_att"] = att
+            if card is self._flame_card("eq", "Weapon"):
+                self._flame_load_att()
+
+    def _flame_rescale(self, width):
+        """Grow the equip window, side panel and tiles with the window (1.0 at ~1400 px wide, up to 1.7)."""
+        k = min(1.7, max(1.0, round(width / 1400, 1)))
+        if k == self._flame_k:
+            return
+        self._flame_k = k
+        for w in self._flame_spacers:
+            w.setFixedSize(int(56 * k), int(56 * k))
+            if isinstance(w, QToolButton):
+                w.setIconSize(QSize(int(44 * k), int(44 * k)))
+        for c in self.flame_cards.values():
+            c["frame"].setFixedWidth(int(320 * k))
+        if self.flame_char_combo.currentData() is not None:
+            self._flame_refresh()
+
     def _flame_setup(self, cid=None):
         cid = self.flame_char_combo.currentData() if cid is None else cid
-        return self.char_flame_setups.setdefault(cid, {"job": "Hero", "weights": list(FLAME_DEFAULT_WEIGHTS),
-                                                       "slots": {}})
+        c = next((c for c in self.characters if c["id"] == cid), None)
+        if c is not None and not c.get("job") and cid in self.char_flame_setups:
+            c["job"] = self.char_flame_setups[cid]["job"]  # older saves: the class was picked in the flame calculator
+        st = self.char_flame_setups.setdefault(cid, {"job": "Hero", "weights": list(FLAME_DEFAULT_WEIGHTS), "slots": {}})
+        if c is not None and c.get("job"):
+            st["job"] = c["job"]
+        return st
 
     def update_flame_page(self):
         cur = self.flame_char_combo.currentData()
@@ -8417,6 +8715,10 @@ class BossTrackerApp(QMainWindow):
             return
         st = self._flame_setup()
         st["job"] = self.flame_job_combo.currentText()
+        c = next((c for c in self.characters if c["id"] == self.flame_char_combo.currentData()), None)
+        if c is not None and c.get("job") != st["job"]:  # the class lives on the character: keep both in step
+            c["job"] = st["job"]
+            self.update_overview_calendar()
         st["weights"] = [sp.value() for sp in self.flame_weight_spins]
         self._flame_card("eq", "Weapon")["base_att"] = self.flame_att_spin.value()
         self.save_data()
@@ -8458,7 +8760,7 @@ class BossTrackerApp(QMainWindow):
             return
         stat = self.flame_table.item(row, 0).text()
         flame = s.setdefault("flame", {})
-        tier = FLAME_TIERS[col - 1]
+        tier = _flame_tiers(s["item"])[col - 1]
         if flame.get(stat) == tier:
             flame.pop(stat)
         else:
@@ -8487,14 +8789,15 @@ class BossTrackerApp(QMainWindow):
         base_att = st["slots"].get("Weapon", {}).get("base_att", 0)  # equipped weapon (for the tiles)
         self.flame_portrait_name.setText(self.flame_char_combo.currentText())
         self.flame_portrait_job.setText(st["job"])
-        wp = _flame_display_icon(st["slots"].get("Weapon", {}).get("item", ""), st["job"])
-        self.flame_portrait_icon.setPixmap(_scaled_pixmap(wp, 72) if wp else QPixmap())
+        art = os.path.join(ITEMS_ASSETS_DIR, "classes", st["job"].replace("/", "-") + ".png")  # class artwork
+        wp = art if os.path.exists(art) else _flame_display_icon(st["slots"].get("Weapon", {}).get("item", ""), st["job"])
+        self.flame_portrait_icon.setPixmap(_scaled_pixmap(wp, int((150 if wp == art else 72) * self._flame_k)) if wp else QPixmap())
         for slot, b in self.flame_slot_btns.items():
             s = st["slots"].get(slot, {})
             item = s.get("item", "")
             level = _flame_item_level(slot, item)
             path = _flame_display_icon(item, st["job"])
-            b.setIcon(QIcon(_scaled_pixmap(path, 44)) if path else QIcon())
+            b.setIcon(QIcon(_scaled_pixmap(path, int(44 * self._flame_k))) if path else QIcon())
             short = _FLAME_SLOT_SHORT.get(slot, slot.upper())
             b.setText("" if path else (item[:14] if item else short))
             if item:
@@ -8509,7 +8812,7 @@ class BossTrackerApp(QMainWindow):
         overview = slot is None
         self.flame_cards_box.setVisible(not overview)
         self.flame_overview.setVisible(overview)
-        self._flame_side.setFixedWidth(620 if overview else 350)
+        self._flame_side.setFixedWidth(int((620 if overview else 350) * self._flame_k))
         for wdg in (self.flame_table, self.flame_ocr_btn, self.flame_ocr_status):
             wdg.setVisible(not overview)
         if overview:
@@ -8567,9 +8870,11 @@ class BossTrackerApp(QMainWindow):
         lines = FLAME_LINES_WEAPON if weapon else FLAME_LINES_ARMOR
         t = self.flame_table
         t.setRowCount(len(lines))
+        tiers = _flame_tiers(item)
+        t.setHorizontalHeaderLabels(["Stat"] + [f"Tier {x}" for x in tiers] + ["Worth"])
         for r, stat in enumerate(lines):
             t.setItem(r, 0, QTableWidgetItem(stat))
-            for c, tier in enumerate(FLAME_TIERS, start=1):
+            for c, tier in enumerate(tiers, start=1):
                 v = _flame_value(stat, tier, level, base_att, weapon) if item else ""
                 cell = QTableWidgetItem(f"{v}%" if item and stat.endswith("%") else str(v))
                 cell.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -8590,12 +8895,16 @@ class BossTrackerApp(QMainWindow):
                 if weapon and not base_att else "")
         cur = _flame_score(flame, level, weights, base_att, weapon)
         n = sum(1 for v in flame.values() if v)
-        warn = f" <span style='color:#e74c3c'>({n} lines picked — boss items have 4)</span>" if n != 4 else ""
+        nb = _flame_nonboss(item)
+        warn = ("" if nb or n == 4 else f" <span style='color:#e74c3c'>({n} lines picked — boss items have 4)</span>")
+        if nb:
+            warn += (" <span style='color:#e67e22'>(Gollux gear: not boss-flame gear — 1-4 lines, tiers 1-5,"
+                     " so flames are much weaker here)</span>")
         parts = [f"<b>Your flame score: <span style='color:#f0c040'>{cur:g}</span></b> main stat · {n} lines{warn}"]
         if flame:
             parts.append(f"<b>Total stats:</b> <span style='color:#7fd4ff'>{_flame_totals(flame, level, base_att, weapon)}</span>")
         for ftype in FLAME_TIER_PROBS:
-            p, avg, gain = _flame_beat_chance(cur, level, weights, ftype, base_att, weapon)
+            p, avg, gain = _flame_beat_chance(cur, level, weights, ftype, base_att, weapon, nb)
             tries = f"~{1 / p:,.0f} flames on average" if p else "can't be beaten"
             per_pt = f" · +{gain:.3g} score per flame (~{1 / gain:,.0f} flames per +1 score)" if gain else ""
             parts.append(f"<b>{ftype}:</b> {p * 100:.3g}% chance to beat it ({tries}) · average roll {avg:.0f}{per_pt}")
@@ -8619,7 +8928,8 @@ class BossTrackerApp(QMainWindow):
                     continue
                 lv, weapon = _flame_item_level(slot, item), slot == "Weapon"
                 ba = c.get("base_att", 0) if weapon else 0
-                p = _flame_beat_chance(_flame_score(c.get("flame", {}), lv, weights, ba, weapon), lv, weights, ftype, ba, weapon)[0]
+                p = _flame_beat_chance(_flame_score(c.get("flame", {}), lv, weights, ba, weapon), lv, weights, ftype, ba,
+                                       weapon, _flame_nonboss(item))[0]
                 entries.append((p, slot, target, item))
         if not entries:
             lbl = QLabel("No items yet — click a slot or use 📷 Scan equip window.")
@@ -8630,11 +8940,12 @@ class BossTrackerApp(QMainWindow):
         for i, (p, slot, target, item) in enumerate(sorted(entries, key=lambda e: -e[0])):
             r, c = divmod(i, per_row)
             tile = QToolButton()
-            tile.setFixedSize(76, 76)
-            tile.setIconSize(QSize(56, 56))
+            k = self._flame_k
+            tile.setFixedSize(int(76 * k), int(76 * k))
+            tile.setIconSize(QSize(int(56 * k), int(56 * k)))
             path = _flame_display_icon(item, st["job"])
             if path:
-                tile.setIcon(QIcon(_scaled_pixmap(path, 56)))
+                tile.setIcon(QIcon(_scaled_pixmap(path, int(56 * k))))
             else:
                 tile.setText(item[:8])
             eq = target == "eq"
