@@ -44,7 +44,7 @@ _BM_PATH = os.path.join(BOSS_ASSETS_DIR, "BlackMage.png")
 _SEREN_PATH = os.path.join(BOSS_ASSETS_DIR, "Seren.png")
 SEREN_AUTO_COMPLETE_MAX_PARTY = 1  # Complete All / Mark Done only tick Seren off for parties this size or smaller
 NUM_WEEKS_TO_SHOW = 4
-APP_VERSION = "v1.43"
+APP_VERSION = "v1.44"
 GITHUB_REPO = "dusa97/BossTracker"
 _ASSET_DIRS = ("assets", "boss", "sources")
 
@@ -104,9 +104,9 @@ ENABLE_ITEM_SCANNER = False
 
 # --- Boss difficulty tiers with 1-member crystal meso values ---
 BOSS_DIFFICULTY_MAP = {
-    "cygnus":    {"Easy":      45_562_500, "Normal":    72_250_000},
-    "hilla":     {"Hard":     56_250_000},
-    "pink bean": {"Chaos":    64_000_000},
+    "cygnus":    {"Easy":       9_112_500, "Normal":    14_450_000},
+    "hilla":     {"Hard":     11_250_000},
+    "pink bean": {"Chaos":    12_800_000},
     "zakum":     {"Chaos":    81_000_000},
     "pierre":    {"Chaos":    81_000_000},
     "von bon":   {"Chaos":    81_000_000},
@@ -117,23 +117,23 @@ BOSS_DIFFICULTY_MAP = {
     "papulatus": {"Chaos":   132_250_000},
     "akechi mitsuhide": {"Normal": 144_000_000},
     "damien":    {"Normal":   169_000_000, "Hard":    421_875_000},
-    "lotus":     {"Normal":    32_512_500, "Hard":    444_675_000, "Extreme":  1_397_500_000},
+    "lotus":     {"Normal":   162_562_500, "Hard":    444_675_000, "Extreme":  1_397_500_000},
     "kalos":     {"Easy":     937_500_000, "Normal": 1_300_000_000, "Chaos":  2_600_000_000, "Extreme": 5_200_000_000},
     "kaling":    {"Easy":   1_031_250_000, "Normal": 1_506_500_000, "Hard":   2_990_000_000, "Extreme": 6_026_000_000},
     "gloom":     {"Normal":   297_675_000, "Chaos":    563_945_000},
     "darknell":  {"Normal":   316_875_000, "Hard":     667_920_000},
     "lucid":     {"Easy":     237_009_375, "Normal":   253_828_125, "Hard":     504_000_000},
     "will":      {"Easy":     246_744_750, "Normal":   279_075_000, "Hard":     621_810_000},
-    "seren":     {"Normal":   889_021_875, "Hard":   1_096_560_000, "Extreme": 4_235_000_000},
+    "seren":     {"Normal":   889_021_875, "Hard":   1_096_562_500, "Extreme": 4_235_000_000},
     "vhilla":    {"Normal":   581_880_000, "Hard":     762_105_000},
     "limbo":     {"Normal": 2_100_000_000, "Hard":   3_745_000_000},
     "baldrix":   {"Normal": 2_800_000_000, "Hard":   4_200_000_000},
     "blackmage": {"Hard":   4_500_000_000, "Extreme": 18_000_000_000},
     "first adversary": {"Easy": 985_000_000, "Normal": 1_365_000_000, "Hard": 2_940_000_000, "Extreme": 5_880_000_000},
-    "guardian angel slime": {"Normal": 231_673_500, "Chaos": 654_578_125},
+    "guardian angel slime": {"Normal": 231_673_500, "Chaos": 600_578_125},
     "malefic star": {"Normal": 1_452_000_000, "Hard": 3_990_000_000},
     "jupiter":   {"Normal": 2_965_000_000, "Hard": 5_953_000_000},
-    "bellona":   {"Easy":   1_165_000_000, "Normal": 1_730_000_000, "Hard":   4_435_000_000},
+    "bellona":   {"Easy":   1_165_000_000, "Normal": 1_730_400_000, "Hard":   4_135_000_000},
 }
 
 MONTHLY_BOSSES = {"blackmage"}
@@ -3624,6 +3624,9 @@ class BossTrackerApp(QMainWindow):
         layout.addWidget(title)
 
         versions = [
+            ("v1.44", "2026-12-29", [
+                "Crystal prices checked against the in-game Intense Power Crystal list: fixed Hard Bellona (4.135B), Normal Bellona (1.7304B), Hard Seren (1,096,562,500), Chaos Guardian Angel Slime (600,578,125), Normal Lotus (162,562,500), Normal Cygnus (14.45M), Easy Cygnus (9,112,500), Chaos Pink Bean (12.8M) and Hard Hilla (11.25M). Everything else already matched.",
+            ]),
             ("v1.43", "2026-12-29", [
                 "Removed the Item Results and Star Force tabs from the top bar. Your saved item results and Star Force data are kept.",
                 "Flame Calculator: the Bonus Stat box is remembered (relative to the MapleStory window), so 📷 Scan flame and ▶ Full scan start right away — 'Change area' to redo it. Medal and Pocket item have a single card like the weapon.",
