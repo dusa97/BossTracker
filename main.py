@@ -44,7 +44,7 @@ _BM_PATH = os.path.join(BOSS_ASSETS_DIR, "BlackMage.png")
 _SEREN_PATH = os.path.join(BOSS_ASSETS_DIR, "Seren.png")
 SEREN_AUTO_COMPLETE_MAX_PARTY = 1  # Complete All / Mark Done only tick Seren off for parties this size or smaller
 NUM_WEEKS_TO_SHOW = 4
-APP_VERSION = "v1.45"
+APP_VERSION = "v1.46"
 GITHUB_REPO = "dusa97/BossTracker"
 _ASSET_DIRS = ("assets", "boss", "sources")
 
@@ -3796,6 +3796,11 @@ class BossTrackerApp(QMainWindow):
         layout.addWidget(title)
 
         versions = [
+            ("v1.46", "2026-12-31", [
+                "Flame Calculator: right-click an item to remove it — works on the equip window slots, the Equipped / Other item boxes and the \"what to flame next\" icons.",
+                "Removing your equipped item equips your other item for that slot, if you have one (its flame comes with it).",
+                "Scan flame goes back to the \"what to flame next\" page after reading, so you see the new order straight away.",
+            ]),
             ("v1.45", "2026-12-29", [
                 "Flame Calculator: scans find the game windows by themselves — Scan equip window, Scan flame and Full scan look for the in-game window titles, so there's no box to drag. A blue square shows where it's searching, orange what it reads, red if nothing was found. Falls back to your saved area, then to dragging.",
                 "Scan flame / Full scan ask you to turn on \"Details\" in the Bonus Stat window when it's off (without it the tier of each line can't be read).",
@@ -8034,6 +8039,8 @@ class BossTrackerApp(QMainWindow):
                 self._flame_spacers.append(b)  # (resized together with the spacers)
                 if slot in FLAME_SLOTS:
                     b.clicked.connect(lambda _c, s=slot: self._flame_select_slot(s))
+                    b.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+                    b.customContextMenuRequested.connect(lambda _p, s=slot: self._flame_remove(s, "eq"))
                     self.flame_slot_btns[slot] = b
                 else:
                     b.setEnabled(False)
@@ -8128,7 +8135,9 @@ class BossTrackerApp(QMainWindow):
                 br.addWidget(equip)
             br.addStretch()
             cl.addLayout(br)
-            card.mousePressEvent = lambda _e, t=target: self._flame_select_target(t)
+            card.mousePressEvent = lambda e, t=target: (
+                self._flame_remove(self._flame_slot, t) if e is not None and e.button() == Qt.MouseButton.RightButton
+                else self._flame_select_target(t))
             cards_l.addWidget(card)
             self.flame_cards[target] = {"frame": card, "icon": icon, "name": name, "info": info, "equip": equip}
         sl.addStretch()
@@ -8608,6 +8617,7 @@ class BossTrackerApp(QMainWindow):
             card["item"] = item
         card["flame"] = flame
         self.save_data()
+        self._flame_slot = None  # back to the "what to flame next" overview
         self._flame_refresh()
         msg = f"Read {len(flame)} line{'s' if len(flame) != 1 else ''} for {item}."
         if len(flame) != 4:
@@ -8617,6 +8627,7 @@ class BossTrackerApp(QMainWindow):
             if slot == "Weapon" and not card.get("base_att"):
                 msg += " Fill in the weapon's base ATT at the top (step 1) and scan again for the ATT line."
         self.flame_ocr_status.setText(msg)
+        self.flame_scan_status.setText(f"{slot}: {msg}")  # (the calculator's status is hidden on the overview)
 
     def _flame_fill_base_att(self, card, item=None):
         """Set the weapon card's base ATT from the game data of this job's version of the weapon."""
@@ -8695,6 +8706,27 @@ class BossTrackerApp(QMainWindow):
         self._flame_target = "eq" if self._flame_slot in FLAME_SINGLE_CARD else target
         self._flame_load_att()
         self._flame_refresh()
+
+    def _flame_remove(self, slot, target):
+        """Right-click: clear that item (and its flame). Removing the equipped one equips the other item, if any."""
+        if slot is None or self.flame_char_combo.currentData() is None:
+            return
+        c = self._flame_card(target, slot)
+        if not c.get("item"):
+            return
+        gone = c["item"]
+        c["item"], c["flame"] = "", {}
+        spare = self._flame_card("spare", slot)
+        if target == "eq" and spare.get("item"):  # the other item moves up into the equipped spot
+            for k in ("item", "flame", "base_att"):
+                if k in spare:
+                    c[k] = spare.pop(k)
+            spare.clear()
+        if self._flame_slot == slot:
+            self._flame_target = "eq"
+        self.save_data()
+        self._flame_refresh()
+        self.flame_scan_status.setText(f"Removed {gone} from {slot}." + (f" Equipped {c['item']} instead." if c.get("item") else ""))
 
     def _flame_swap(self):
         """Equip the other item: swap item, flame and base ATT between the two cards."""
@@ -8955,6 +8987,8 @@ class BossTrackerApp(QMainWindow):
                                " font-size: 9px; } QToolButton:hover { background-color: #30343b; }"
                                % ("2px solid #e67e22" if eq else "1px solid #4a505a"))
             tile.clicked.connect(lambda _c, s=slot, t=target: (self._flame_select_slot(s), self._flame_select_target(t)))
+            tile.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+            tile.customContextMenuRequested.connect(lambda _p, s=slot, t=target: self._flame_remove(s, t))
             pct = QLabel(f"{p * 100:.3f}%")
             pct.setAlignment(Qt.AlignmentFlag.AlignCenter)
             pct.setStyleSheet(f"color: {'#e0e0e0' if eq else '#9aa0aa'}; font-size: 13px; font-weight: bold;")
