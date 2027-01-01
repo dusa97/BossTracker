@@ -17,6 +17,6 @@ jobs:
           URL: ${{ github.event.release.html_url }}
           BODY: ${{ github.event.release.body }}
         run: |
-          jq -n --arg t "BossTracker $TAG" --arg u "$URL" --arg d "${BODY:0:4000}" \
-            '{username: "BossTracker", embeds: [{title: $t, url: $u, description: $d, color: 15105570}]}' \
+          jq -n --arg t "MapleTracker $TAG" --arg u "$URL" --arg d "${BODY:0:4000}" \
+            '{username: "MapleTracker", embeds: [{title: $t, url: $u, description: $d, color: 15105570}]}' \
           | curl -fsS -H "Content-Type: application/json" -d @- "$WEBHOOK"

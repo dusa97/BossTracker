@@ -1,4 +1,4 @@
-"""Every list that enumerates items must agree about the Brilliant five.
+"""Every list that enumerates items must agree about the six Brilliant items.
 
 These lists live apart (shelf category, pitched tracker, boss drop table) and drifted
 once already, so this pins them together.
@@ -8,23 +8,23 @@ import os
 import main
 
 BRILLIANT = {"blissful nightmare", "whisper of the source", "oath of death",
-             "immortal legacy", "original sin of pride"}
+             "immortal legacy", "original sin of pride", "sanguinary spirit"}
 
 
 def category(name):
     return next(n for c, _col, n in main.ITEM_CATEGORIES if c == name)
 
 
-def test_brilliant_category_is_exactly_the_five():
+def test_brilliant_category_is_exactly_the_six():
     assert category("Brilliant") == BRILLIANT
 
 
-def test_all_five_are_selectable_in_the_pitched_tracker():
+def test_all_six_are_selectable_in_the_pitched_tracker():
     pitched = {n.lower() for n, _f in main.PITCHED_ITEMS}
     assert BRILLIANT <= pitched, BRILLIANT - pitched
 
 
-def test_all_five_are_dropped_by_some_boss():
+def test_all_six_are_dropped_by_some_boss():
     dropped = {d.lower() for drops in main.BOSS_DROPS.values() for d in drops}
     assert BRILLIANT <= dropped, BRILLIANT - dropped
 
