@@ -21,7 +21,9 @@ import urllib.request
 import zipfile
 from datetime import date, datetime, timedelta
 import numpy as np
-from PIL import Image, ImageDraw, ImageEnhance, ImageFont, ImageOps
+from PIL import Image, ImageDraw, ImageEnhance, ImageFont, ImageGrab, ImageOps
+import boss_watch
+import inventory_scan as inv
 from PyQt6.QtCore import (
     Qt, QMimeData, QTimer, QPoint, QEvent, QRect, QSize, QThread, pyqtSignal,
     QBuffer, QIODevice,
@@ -32,7 +34,8 @@ from PyQt6.QtWidgets import (
     QGridLayout, QLabel, QScrollArea, QFrame, QPushButton, QInputDialog,
     QStackedWidget, QTableWidget, QTableWidgetItem, QHeaderView, QCalendarWidget,
     QDialog, QDialogButtonBox, QMessageBox, QTabWidget, QListWidget, QCheckBox,
-    QComboBox, QSpinBox, QLineEdit, QFileDialog, QPlainTextEdit, QProgressDialog, QDoubleSpinBox, QMenu, QToolButton, QFormLayout
+    QComboBox, QSpinBox, QLineEdit, QFileDialog, QPlainTextEdit, QProgressDialog, QDoubleSpinBox, QMenu, QToolButton, QFormLayout,
+    QSlider, QStyle
 )
 
 if getattr(sys, 'frozen', False):
@@ -48,7 +51,7 @@ _BM_PATH = os.path.join(BOSS_ASSETS_DIR, "BlackMage.png")
 _SEREN_PATH = os.path.join(BOSS_ASSETS_DIR, "Seren.png")
 SEREN_AUTO_COMPLETE_MAX_PARTY = 1  # Complete All / Mark Done only tick Seren off for parties this size or smaller
 NUM_WEEKS_TO_SHOW = 4
-APP_VERSION = "v1.48"
+APP_VERSION = "v1.49"
 GITHUB_REPO = "dusa97/BossTracker"
 _ASSET_DIRS = ("assets", "boss", "sources")
 
@@ -66,7 +69,7 @@ def _fetch_latest_release():
 
 
 # Scrolling a page with the mouse over a number or a list must not change it: the wheel goes to the page instead.
-for _cls in (QSpinBox, QDoubleSpinBox, QComboBox):
+for _cls in (QSpinBox, QDoubleSpinBox, QComboBox, QSlider):
     _cls.wheelEvent = lambda self, e: e.ignore()
 
 
@@ -637,6 +640,26 @@ BOSS_DIFFICULTY_MAP = {
 }
 
 MONTHLY_BOSSES = {"blackmage"}
+EASY_BOSSES = ("akechi mitsuhide", "papulatus", "vellum", "magnus", "princess no", "zakum", "pierre", "von bon", "crimson queen")  # one difficulty, soloed by any main
+CRYSTALS_PER_WEEK = 180  # all characters together, Black Mage crystals included
+CRYSTALS_PER_CHAR = 14   # weekly bosses of one character; a Black Mage crystal can be sold on top of these
+
+
+def _best_crystals(weekly, black_mages=()):
+    """Which crystals to sell for the most mesos. weekly = {character: [(value, boss)]}, black_mages = [(value, character)] that
+    are sold in any case. Gives (sold {character: [(value, boss)]}, over the 14 {...}, over the 180 {...}), each dearest first.
+    Taking the dearest ones is the best there is: every crystal uses up exactly one place."""
+    sold, over14, pool = {c: [] for c in weekly}, {}, []
+    for c, crystals in weekly.items():
+        ranked = sorted(crystals, key=lambda x: (-x[0], x[1]))
+        over14[c] = ranked[CRYSTALS_PER_CHAR:]
+        pool += [(value, c, boss) for value, boss in ranked[:CRYSTALS_PER_CHAR]]
+    pool.sort(key=lambda x: -x[0])
+    room = max(CRYSTALS_PER_WEEK - len(black_mages), 0)
+    over180 = {c: [] for c in weekly}
+    for i, (value, c, boss) in enumerate(pool):
+        (sold if i < room else over180)[c].append((value, boss))
+    return sold, over14, over180
 
 # Boss Info tab: (level, required force, total HP over all phases) per (boss, difficulty).
 # From the MapleStory Wiki (Dec 2026); many HP values are the wiki's own estimates.
@@ -1256,7 +1279,11 @@ def _cached_icon(iid):
 
 def _fetch_class_icons(job, progress=None):
     """Download (once) this job's class icons from maplestory.io into the local cache. Returns how many are missing."""
-    todo = [iid for _item, iid, _t in _flame_class_icon_ids(job) if not _cached_icon(iid)]
+    return _fetch_icons([iid for _item, iid, _t in _flame_class_icon_ids(job)], progress)
+
+
+def _fetch_icons(ids, progress=None):
+    todo = [iid for iid in ids if not _cached_icon(iid)]
     if not todo:
         return 0
     os.makedirs(_ICON_CACHE, exist_ok=True)
@@ -1328,6 +1355,38 @@ def _flame_display_icon(item, job):
                 return _cached_icon(iid)
             best = best or _cached_icon(iid)
     return best or _flame_icon(item)
+
+
+def _on_close(go):
+    """A closeEvent that also calls go(). It must not return anything: PyQt ends the whole app when it does."""
+    def closed(event):
+        event.accept()
+        go()
+    return closed
+
+
+def _inv_refs(job):
+    """(gear pictures, material pictures, how many are missing) the inventory scan compares with. Downloads them the first time."""
+    gear = [(item, iid) for item, iid, _t in _flame_class_icon_ids(job) if not item.endswith("Weapon")] + list(inv.GEAR.items())
+    gear += [("Eternal Shoulder", iid) for c, iid in inv.SHOULDERS.items() if c in FLAME_JOB_CLASS.get(job, "")]
+    stuff = [(k, v[1]) for k, v in {**inv.RESOURCES, **inv.PIECES, **inv.FRAGMENTS}.items() if v[1]]
+    missing = _fetch_icons([iid for _n, iid in gear + stuff])
+    load = lambda items: [x for x in (inv.load_ref(n, _cached_icon(iid)) for n, iid in items if _cached_icon(iid)) if x]
+    return load(gear), load(stuff) + [inv.load_ref("bellona", inv.bellona_png())], missing
+
+
+def _inv_title(rgb, which):
+    """(x, y) of the Inventory or Bag window's title, or None."""
+    at = _match_mask(np.pad(inv.yellow(rgb), ((0, 0), (24, 0))), inv.title_mask(which))
+    return at  # (24 px of padding on the left, 24 px of empty space in the title mask)
+
+
+def _inv_points(rgb, t):
+    """{"points": the number in the Trace Restoration window with its title at t, or None}"""
+    sheet = inv.points_picture(rgb, t)
+    text = re.sub(r"\D", "", "".join(t for _y, t in _ocr_lines(sheet) or []).translate(_DIGIT_FIX)) if sheet else ""
+    ok = re.fullmatch(r"553(\d{1,4})", text)  # the known digits in front must come out right too
+    return {"points": int(ok.group(1)) if ok and int(ok.group(1)) <= 5000 else None}
 
 
 class _IconFetchThread(QThread):
@@ -1504,11 +1563,34 @@ _HEXA_PILLS = {
     "reinCore1": (199, 374), "reinCore2": (164, 434), "reinCore3": (94, 434), "reinCore4": (59, 494),
     "solJanus": (299, 374), "generalCore2": (331, 434), "generalCore3": (401, 434), "generalCore4": (436, 480),
 }
-# the pill's 5 px digits. ponytail: 4/5/6/7 haven't been seen yet, so those levels come out blank (typed by hand);
+# the pill's 5 px digits; 6 is the 9 turned upside down, not seen in the game yet.
+# ponytail: 4 and 7 haven't been seen yet either, so those levels come out blank (typed by hand);
 # add their patterns here from a screenshot that shows them.
 _HEXA_DIGITS = {k: np.array([c == "#" for c in v]).reshape(5, -1) for k, v in {
     "0": ".###.#...##...##...#.###.", "1": "##.#.#.#.#", "2": "####.....#.#####....#####",
-    "3": "####.....#.####....#####.", "8": ".###.#...#.###.#...#.###.", "9": ".###.#...#.####....#.###."}.items()}
+    "3": "####.....#.####....#####.", "5": "######....####.....#####.", "6": ".###.#....####.#...#.###.",
+    "8": ".###.#...#.###.#...#.###.", "9": ".###.#...#.####....#.###."}.items()}
+
+
+# Skill rings: (key in the preset's "seedRing", key in "special" or None, name in the game)
+SC_RINGS = (
+    ("restraintRing", "restraintRing", "Ring of Restraint"), ("continuosRing", "continuosRing", "Continuous Ring"),
+    ("weaponRing", "weaponRing", "Weapon Jump"), ("riskTakerRing", "riskTaker", "Risk Taker"),
+    ("ringOfSum", "ringOfSum", "Totalling Ring"), ("criDamageRing", None, "Critical Damage Ring"),
+    ("levelRing", None, "Level Jump"), ("ultiRing", None, "Ultimatum Ring"), ("durabilityRing", None, "Durability Ring"))
+_RING_DIGITS = {k: np.array([c == "#" for c in v]).reshape(8, 6) for k, v in {  # the "Lv" number on a ring's picture
+    # ponytail: no Lv. 1 ring seen yet, its level stays blank (typed by hand)
+    "2": ".####.##..####..##....##...##...##...##...######", "3": ".####.##..##....##..###.....##....####..##.####.",
+    "4": "...##...###..####.##.##.##.##.######...##....##.", "5": "########....##....#####.##..##....####..##.####.",
+    "6": ".####.##..####....#####.##..####..####..##.####."}.items()}
+
+
+def _ring_level(rgb):
+    """Level of a skill ring from its scanned picture ("Lv6" in the corner), or "" when it can't be read."""
+    if rgb.shape[:2] != (74, 74):
+        return ""
+    g = rgb[51:67:2, 26:38:2].max(-1) > 150  # the gold digit on its dark outline, every pixel doubled
+    return next((k for k, t in _RING_DIGITS.items() if (t != g).sum() <= 1), "")
 
 
 def _sc_no_hexa(job):
@@ -1520,6 +1602,13 @@ def _hexa_skill_tab(rgb, title):
     """Is the HEXA Skill tab (not HEXA Stat) the one open? Its label is bright white when active."""
     r = _sc_crop(rgb, title, (56, 43, 58, 13))
     return int((r.min(-1) > 200).sum()) > 60
+
+
+def _hexa_digit(g):
+    """The digit a glyph shows, one stray pixel forgiven unless it then fits two digits (6, 8 and 9 are close)."""
+    off = {k: (t != g).sum() for k, t in _HEXA_DIGITS.items() if t.shape == g.shape}
+    fits = [k for k, n in off.items() if n == 0] or [k for k, n in off.items() if n == 1]
+    return fits[0] if len(fits) == 1 else None
 
 
 def _hexa_pill_level(rgb, title, xy):
@@ -1539,7 +1628,7 @@ def _hexa_pill_level(rgb, title, xy):
                 elif not on and start is not None:
                     g = band[:, start:i]
                     if g.sum() >= 4:
-                        ds.append(next((k for k, t in _HEXA_DIGITS.items() if t.shape == g.shape and (t != g).sum() <= 1), None))
+                        ds.append(_hexa_digit(g))
                     start = None
             if len(ds) == 2 and all(ds):
                 return int("".join(ds))
@@ -2199,6 +2288,74 @@ def _maple_window_rect():
         return None
 
 
+def _maple_client_rect():
+    """(left, top, width, height) of the game picture itself (no window border) in physical pixels, or None."""
+    try:
+        user32 = ctypes.windll.user32
+        hwnd = user32.FindWindowW("MapleStoryClass", None) or user32.FindWindowW(None, "MapleStory")
+        r, at = wintypes.RECT(), wintypes.POINT(0, 0)
+        if (not hwnd or user32.IsIconic(hwnd) or not user32.GetClientRect(hwnd, ctypes.byref(r))
+                or not user32.ClientToScreen(hwnd, ctypes.byref(at)) or r.right < 800):
+            return None
+        return at.x, at.y, r.right, r.bottom
+    except (AttributeError, OSError):
+        return None
+
+
+def _grab_physical(x, y, w, h):
+    """RGB picture of a part of the desktop (physical pixels). Works outside the GUI thread."""
+    return np.asarray(ImageGrab.grab((x, y, x + w, y + h), all_screens=True).convert("RGB"))
+
+
+class _BossWatchThread(QThread):
+    """Looks at the game about once a second, and several times a second at the pickup lines."""
+    news = pyqtSignal(list)      # boss_watch.Watcher events
+    status = pyqtSignal(object)  # None = no game window, () = not in a boss, (boss, difficulty, cleared or "practice" or "before")
+
+    def __init__(self, drops, parent=None):
+        super().__init__(parent)
+        self.w, self.stopped = boss_watch.Watcher(drops), False
+
+    def run(self):
+        next_top, shots = 0.0, 0
+        while not self.stopped:
+            t0, w = time.monotonic(), self.w
+            try:
+                box = _maple_client_rect()
+                if box is None:
+                    self.status.emit(None)
+                    self._wait(1.0)
+                    continue
+                x, y, gw, gh = box
+                if t0 >= next_top:
+                    next_top = t0 + 1.0
+                    top = _grab_physical(x, y, gw, 150)
+                    w.title(boss_watch.read_title(top), t0)
+                    secs, practice = boss_watch.read_clock(top)
+                    out = w.timer(secs, t0, practice)
+                    if out:
+                        self.news.emit(out)
+                    self.status.emit((*w.run, "practice" if w.practice else "before" if w.ends is None and not w.cleared else w.cleared) if w.run else ())
+                if w.run:
+                    lx, ly, lw, lh = boss_watch.loot_box(gw, gh)
+                    shot = _grab_physical(x + lx, y + ly, lw, lh)
+                    seen = boss_watch.read_loot(shot, w.wants())
+                    out = w.loot(seen)
+                    if seen:  # the last pickups stay as pictures, to check a drop afterwards
+                        _sc_debug_save(f"boss_loot_{shots % 30}", shot)
+                        shots += 1
+                    if out:
+                        self.news.emit(out)
+            except OSError:  # the screen can't be read for a moment (locked PC, Windows asking for permission)
+                self._wait(1.0)
+            self._wait(max(0.02, (0.12 if w.cleared else 0.3 if w.run else 1.0) - (time.monotonic() - t0)))
+
+    def _wait(self, secs):
+        end = time.monotonic() + secs
+        while not self.stopped and time.monotonic() < end:
+            time.sleep(min(0.1, max(0.0, end - time.monotonic())))
+
+
 def _screen_for_physical_point(x, y):
     """QScreen containing a physical-pixel point (screens' top-left is native; size scales with DPI)."""
     for sc in QApplication.screens():
@@ -2240,6 +2397,9 @@ def _tip_render(text):
     m = np.pad(m, ((4, 4), (0, 0)))[top + 4:top + 4 + _TIP_H]
     cols = np.where(m.any(0))[0]
     return m[:, cols.min():cols.max() + 1]
+
+
+boss_watch.render = _tip_render
 
 
 @functools.lru_cache(maxsize=1)
@@ -2419,6 +2579,30 @@ def _read_item_tooltip(rgb):
     return out
 
 
+# Real names of common gear, in the game's spelling. A scanned name that is almost one of these becomes it.
+# ponytail: names not listed here (class armor, weapons...) stay as they were read; add them when one comes out wrong.
+_ITEM_NAMES = sorted({n for slot in ("Pendant 1", "Belt", "Earrings", "Face Accessory", "Medal", "Pocket Item") for n, _lv in FLAME_ITEMS[slot]} | {
+    "Starving Blood-Red Wraith", "Magic Eyepatch", "Papulatus Mark", "Endless Terror", "Whisper of the Source",
+    "Superior Gollux Ring", "Reinforced Gollux Ring", "Guardian Angel Ring", "Dawn Guardian Angel Ring", "Meister Ring",
+    "Estella Earrings", "Black Heart", "Total Control", "Genesis Badge", "Inspector's Mapae", "Ring of Restraint",
+    "Continuous Ring", "Risk Taker Ring", "Totalling Ring", "Critical Damage Ring", "Ultimatum Ring", "Durability Ring"})
+
+
+def _name_key(t):
+    """Letters only, with the ones the text reader mixes up in the game's font made equal (f/t, ri/n, rn/m, l/i, 0/o)."""
+    t = t.lower().replace("0", "o").replace("1", "i").replace("l", "i").replace("rn", "m").replace("ri", "n").replace("f", "t")
+    return re.sub("[^a-z]", "", t)
+
+
+def _item_name(text):
+    """The real item name for a scanned one ("source ot suttenng" -> "Source of Suffering"), or the text as it is."""
+    import difflib
+    text = re.sub(r"^[^A-Za-z]+| Special Item$", "", text or "")  # specks before the name, the small line under it
+    keys = {_name_key(n): n for n in _ITEM_NAMES}
+    hit = difflib.get_close_matches(_name_key(text), keys, n=1, cutoff=0.88)
+    return keys[hit[0]] if hit else text
+
+
 def _tip_name(mask):
     """Item name from a tooltip's name_img (white on black), by Windows OCR; "" when it can't be read."""
     rows = np.where(mask.any(1))[0]
@@ -2428,7 +2612,7 @@ def _tip_name(mask):
     crop = Image.fromarray(255 - mask[rows.min():rows.max() + 1])
     sheet = Image.new("L", (crop.width * 3 + 80, crop.height * 3 + 80), 255)
     sheet.paste(crop.resize((crop.width * 3, crop.height * 3), Image.LANCZOS), (40, 40))
-    return re.sub(r"^[^A-Za-z]+", "", " ".join(t for _y, t in sorted(_ocr_lines(sheet) or [])))  # (specks before the name)
+    return _item_name(" ".join(t for _y, t in sorted(_ocr_lines(sheet) or [])))
 
 
 GEAR_SLOTS = [row[c] for c in range(7) for row in FLAME_EQUIP_GRID  # scan order: the equip window column by column
@@ -2636,7 +2820,7 @@ def _sf_luck(start, steps, spare=0, shares=(0.25, 0.5, 0.75, 0.95, 0.99)):
     target = len(steps)
     a = np.eye(target) - _sf_matrix(steps, target)
     lo = min(start, 12)  # no boom drops below 12★, so lower stars than the start are never seen: leave them out
-    size, out = target - lo, []
+    out = []
     for costs in ([(c, b * 0 + spare) for c, _ok, b in steps], [(0.0, 1.0)] * target):
         mean = np.linalg.solve(a, np.array([c + b * x for (c, x), (_c, _ok, b) in zip(costs, steps)]))[start]
         if mean <= 0:
@@ -2650,21 +2834,40 @@ def _sf_luck(start, steps, spare=0, shares=(0.25, 0.5, 0.75, 0.95, 0.99)):
         def phase(x):
             k, f = divmod(x / unit, 1)
             return w ** k * ((1 - f) + f * w)
-        m = np.zeros((len(w), size, size), complex)
-        rhs = np.zeros((len(w), size), complex)
+        up = {}  # star -> what it takes to get from it to the next star; a boom means climbing back up through the stars below
         for st, ((c, x), (_c, ok, boom)) in list(enumerate(zip(costs, steps)))[lo:]:
             p = phase(c)
-            m[:, st - lo, st - lo] += p * (1 - ok - boom)
-            if st + 1 < target:
-                m[:, st - lo, st + 1 - lo] += p * ok
-            else:
-                rhs[:, st - lo] = p * ok
-            if boom:
-                m[:, st - lo, _sf_boom_star(st) - lo] += p * phase(x) * boom
-        dist = np.fft.irfft(np.linalg.solve(np.eye(size) - m, rhs[..., None])[:, start - lo, 0], n)
+            back = p * phase(x) * boom * math.prod(up[k] for k in range(_sf_boom_star(st), st)) if boom else 0
+            up[st] = p * ok / (1 - p * (1 - ok - boom) - back)
+        dist = np.fft.irfft(math.prod(up[st] for st in range(start, target)), n)
         cdf = np.cumsum(dist)
         out.append([float(np.searchsorted(cdf, q - 1e-9) * unit) for q in shares])
     return out
+
+
+_SF_PERCENT = tuple(x / 100 for x in range(1, 100))
+
+
+def _sf_chance(need, have):
+    """% of players who make it with this many spares; need = the booms that are enough for 1%, 2% ... 99% of them."""
+    return sum(b <= have for b in need)
+
+
+def _sf_ladder(rec):
+    """Add where the tapping starts ("from"). Laddering leaves the worn item alone and taps a copy on the side, from its own stars."""
+    rec["ladder"] = bool(rec.get("ladder"))
+    rec["side"] = min(rec.get("side") or 0, rec["stars"])
+    rec["from"] = rec["side"] if rec["ladder"] else rec["stars"]
+    return rec
+
+
+def _sf_chance_text(share):
+    return "99%+" if share == 99 else f"{share}%" if share else "under 1%"
+
+
+def _sf_risk(share):
+    """(color, word) for a chance to make it before the spares run out."""
+    return ("#2ecc71", "safe") if share >= 80 else ("#f0c040", "a gamble") if share >= 50 else ("#e74c3c", "a big gamble")
 
 
 def _equip_slot_pos(slot):
@@ -3260,6 +3463,63 @@ class DraggableAssetItem(QLabel):
             drag.exec(Qt.DropAction.CopyAction)
 
 
+class _StarSlider(QSlider):
+    """Small slider over the ways to tap one star, from the plain tap (left) to no boom (right)."""
+    _HANDLE = 14
+
+    def __init__(self, label):
+        super().__init__(Qt.Orientation.Horizontal)
+        self.label, self.modes = label, []  # modes: [(mode, text under the slider, tooltip)]
+        self.setTracking(False)  # the plan is worked out again on release, only the text follows the drag
+        self.setPageStep(1)
+        self.setFixedHeight(20)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setStyleSheet(
+            "QSlider { background: transparent; }"
+            "QSlider::groove:horizontal { height: 4px; background: #3a3a3a; border-radius: 2px; }"
+            "QSlider::sub-page:horizontal { background: #e67e22; border-radius: 2px; }"
+            f"QSlider::handle:horizontal {{ width: {self._HANDLE}px; height: 14px; margin: -5px 0; background: white; border-radius: 7px; }}"
+            "QSlider::handle:horizontal:hover, QSlider::handle:horizontal:focus { background: #f5b041; }")
+        self.sliderMoved.connect(self._show)
+        self.valueChanged.connect(self._show)
+
+    def set_modes(self, modes, mode):
+        self.modes = modes
+        self.blockSignals(True)
+        self.setRange(0, len(modes) - 1)
+        self.setValue(next((i for i, m in enumerate(modes) if m[0] == mode), 0))
+        self.blockSignals(False)
+        self._show(self.value())
+        self.update()
+
+    def mode(self):
+        return self.modes[self.value()][0] if self.modes else 1
+
+    def _show(self, i):
+        _m, text, tip = self.modes[i]
+        self.label.setText(text)
+        self.label.setToolTip(tip)
+        self.setToolTip(tip)
+
+    def mousePressEvent(self, e):
+        if e.button() == Qt.MouseButton.LeftButton:  # jump to the clicked step, and drag on from there
+            self.setSliderPosition(QStyle.sliderValueFromPosition(
+                0, self.maximum(), round(e.position().x() - self._HANDLE / 2), self.width() - self._HANDLE))
+            self._show(self.sliderPosition())
+        super().mousePressEvent(e)
+
+    def paintEvent(self, e):
+        p = QPainter(self)  # a dot per step, under the handle
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor("#777777"))
+        for i in range(self.maximum() + 1):
+            x = self._HANDLE // 2 + QStyle.sliderPositionFromValue(0, self.maximum(), i, self.width() - self._HANDLE)
+            p.drawEllipse(QPoint(x, self.height() // 2), 4, 4)
+        p.end()
+        super().paintEvent(e)
+
+
 class ClickableCellIcon(QWidget):
     def __init__(self, item_index, image_path, item_state, difficulty_text, party_size, is_inherited, left_click_cb,
                  right_click_cb, party_click_cb=None, boss_key=None, is_converted=False):
@@ -3646,7 +3906,7 @@ class CharacterProfileCard(QFrame):
                  task_summary=None, blackmage_done=False, blackmage_difficulty=None,
                  blackmage_click_cb=None, blackmage_edit_cb=None, drop_rate=None, drop_rate_cb=None,
                  seren_state=None, seren_done=False, seren_click_cb=None,
-                 seren_auto=False, seren_auto_cb=None):
+                 seren_auto=False, seren_auto_cb=None, scan_cb=None, scanning=False):
         super().__init__()
         self.char_id = char_data["id"]
         self.click_callback = click_callback
@@ -3836,6 +4096,16 @@ class CharacterProfileCard(QFrame):
         if complete_cb:
             btn_done.clicked.connect(lambda: complete_cb(self.char_id))
         done_row.addWidget(btn_done)
+        if scan_cb:
+            btn_scan = QPushButton("■ Stop" if scanning else "▶ Scan")
+            btn_scan.setToolTip("Stop watching the game" if scanning else
+                                "Watch the game while you do bosses on this character: every boss you clear and its drops are filled in by themselves")
+            btn_scan.setStyleSheet(
+                "QPushButton { background-color: %s; color: white; border-radius: 3px; padding: 3px 6px; font-size: 11px; font-weight: bold; border: none; }"
+                "QPushButton:hover { background-color: #e67e22; }" % ("#a93226" if scanning else "#1f5080"))
+            btn_scan.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn_scan.clicked.connect(lambda: scan_cb(self.char_id))
+            done_row.addWidget(btn_scan)
         layout.addLayout(done_row)
 
     def _normal_style(self):
@@ -4359,6 +4629,10 @@ class BossTrackerApp(QMainWindow):
         self.char_exclusion_history = {}
         self.char_flame_setups = {}
         self.char_cube_setups = {}  # cid -> {slot: {"tier", "want", "level", "goal"}}
+        self.boss_scans = {}  # "cid|week" -> ["boss|difficulty"] cleared while the scan watched
+        self._bw = None       # the boss scan that is running
+        self.opt_skip = {}    # meso optimizer: {"all" or cid as text: [bosses you don't want to do], "add": [bosses every character could do too]}
+        self.char_inventory = {}  # cid -> {"gear": {item: {"copies", "good", "traces"}}, "have": {material: how many}, "scanned": date}
         self.char_gear = {}  # cid -> {slot: scanned item: name, level, stars, flame / potential lines}
         self.char_star_setups = {}  # cid -> {slot: {"stars", "level", "spare", "goal"}} typed on the Star Force tab
         self.equiv_options = {}  # Character Scan's stat equivalence: {"unit": row key, "amounts": {row key: n}}
@@ -4408,6 +4682,7 @@ class BossTrackerApp(QMainWindow):
         self.build_gear_page()  # index in self._gear_idx
         self.build_sf_page()  # index in self._sf_idx
         self.build_up_page()  # index in self._up_idx
+        self.build_inv_page()  # index in self._inv_idx
         self.build_chat_page()  # index in self._chat_idx
         self._dev_idx = self._gear_idx  # Character Dev sub-tab that opens next
         self.view_stack.currentChanged.connect(self._sync_dev_tabs)
@@ -4442,7 +4717,10 @@ class BossTrackerApp(QMainWindow):
         listener = getattr(self, '_scan_hotkey_listener', None)
         if listener is not None:
             listener.stop()
-        for t in (self._chat_thread, self._chat_models_thread):
+        if self._bw:
+            self._bw["thread"].stopped = True
+            self._bw["panel"].hide()
+        for t in (self._chat_thread, self._chat_models_thread, self._bw and self._bw["thread"]):
             if t and t.isRunning():
                 t.stopped = True
                 if not t.wait(3000):
@@ -4609,6 +4887,9 @@ class BossTrackerApp(QMainWindow):
             "up_options": self.up_options,
             "chat_options": self.chat_options,
             "char_gear": {str(k): v for k, v in self.char_gear.items()},
+            "char_inventory": {str(k): v for k, v in self.char_inventory.items()},
+            "boss_scans": self.boss_scans,
+            "opt_skip": self.opt_skip,
             "flame_scan_area": self.flame_scan_area,
             "char_scouter": {str(k): v for k, v in self.char_scouter.items()},
             "scouter_export_dir": self.scouter_export_dir,
@@ -4687,6 +4968,11 @@ class BossTrackerApp(QMainWindow):
             self.up_options = data.get("up_options", {})
             self.chat_options = data.get("chat_options", {})
             self.char_gear = {int(k): v for k, v in data.get("char_gear", {}).items()}
+            self.char_inventory = {int(k): v for k, v in data.get("char_inventory", {}).items()}
+            self.boss_scans = data.get("boss_scans", {})
+            self.opt_skip = data.get("opt_skip", {})
+            for it in (it for gear in self.char_gear.values() for it in gear.values()):
+                it["name"] = _item_name(it.get("name"))  # scans from before names were corrected
             self.flame_scan_area = data.get("flame_scan_area")
             self.char_scouter = {int(k): v for k, v in data.get("char_scouter", {}).items()}
             self._split_old_buffs()
@@ -5053,9 +5339,9 @@ class BossTrackerApp(QMainWindow):
         dev_hbox = QHBoxLayout(self.dev_bar)
         dev_hbox.setContentsMargins(15, 6, 15, 6)
         dev_hbox.setSpacing(8)
-        self.tab_gear, self.tab_flame, self.tab_cubing, self.tab_sf, self.tab_up, self.tab_scouter = (
-            QPushButton(t) for t in ("Character Scan", "Flame Calculator", "Cubing", "Star Force", "Upgrades", "Scouter Export"))
-        for btn in (self.tab_gear, self.tab_flame, self.tab_cubing, self.tab_sf, self.tab_up, self.tab_scouter):
+        self.tab_gear, self.tab_flame, self.tab_cubing, self.tab_sf, self.tab_up, self.tab_inv, self.tab_scouter = (
+            QPushButton(t) for t in ("Character Scan", "Flame Calculator", "Cubing", "Star Force", "Upgrades", "Inventory", "Scouter Export"))
+        for btn in (self.tab_gear, self.tab_flame, self.tab_cubing, self.tab_sf, self.tab_up, self.tab_inv, self.tab_scouter):
             btn.setStyleSheet(btn_style)
             btn.setCheckable(True)
             dev_hbox.addWidget(btn)
@@ -5154,7 +5440,7 @@ class BossTrackerApp(QMainWindow):
 
     def _sync_dev_tabs(self, stack_idx):
         """Show the Character Dev sub-tab bar only on its pages, and remember which one was open."""
-        on = stack_idx in (self._gear_idx, self._flame_idx, self._scouter_idx, self._cube_idx, self._sf_idx, self._up_idx)
+        on = stack_idx in (self._gear_idx, self._flame_idx, self._scouter_idx, self._cube_idx, self._sf_idx, self._up_idx, self._inv_idx)
         if on:
             self._dev_idx = stack_idx
         self.dev_bar.setVisible(on)
@@ -5179,6 +5465,7 @@ class BossTrackerApp(QMainWindow):
             getattr(self, "_gear_idx", -1): self.update_gear_page,
             getattr(self, "_sf_idx", -1): self.update_sf_page,
             getattr(self, "_up_idx", -1): self.update_up_page,
+            getattr(self, "_inv_idx", -1): self.update_inv_page,
             getattr(self, "_chat_idx", -1): self.update_chat_page,
         }.get(stack_idx)
         if refresh:
@@ -5304,6 +5591,11 @@ class BossTrackerApp(QMainWindow):
         btn_ranks.setToolTip("Connect your characters to the official rankings: picture, level, rank and legion")
         btn_ranks.clicked.connect(self.open_ranks_dialog)
         small_row.addWidget(btn_ranks)
+        btn_optimize = QPushButton("💰 Optimize mesos")
+        btn_optimize.setStyleSheet(small_btn)
+        btn_optimize.setToolTip(f"Which crystals to sell this week: {CRYSTALS_PER_WEEK} in total, {CRYSTALS_PER_CHAR} per character, and as many Black Mages as you want")
+        btn_optimize.clicked.connect(self.open_meso_optimizer)
+        small_row.addWidget(btn_optimize)
         small_row.addStretch()
         left_vbox.addLayout(small_row)
 
@@ -5916,6 +6208,19 @@ class BossTrackerApp(QMainWindow):
         layout.addWidget(title)
 
         versions = [
+            ("v1.49", "2027-01-02", [
+                "New boss scan: click ▶ Scan on a character in the Weekly Tracker and do your bosses. MapleTracker reads the map name, the boss timer and the pickup lines on your screen, and fills in every boss you clear and its drops by itself. Click Stop when you're done. Keep the minimap open. Practice mode doesn't count.",
+                "The boss scan marks the week as done once every boss is cleared. A Seren you run with a party may still be open.",
+                "New 💰 Optimize mesos button in the Weekly Tracker: shows if you get the most mesos from 180 crystals a week and 14 per character, and what to leave out if you're over. Pick how many Black Mages you do, leave out bosses you don't like and add easy ones.",
+                "New Inventory tab in Character Dev: scans your spare gear, Star Cores, boss pieces and Trace Restoration points, and shows your chance to reach the next star with the spares you have. The Spares button on Character Scan starts it.",
+                "Star Force: counts your spares and says if a goal is safe, a gamble or a big gamble. Sliders for every star, and every item can have its own way of tapping.",
+                "Star Force: new Ladder option for items you don't want to risk. You tap a copy on the side and keep the one you wear.",
+                "Upgrades: shows stars, cubes and flames more clearly, your chance with your spares, and how to tap each item, which you can change right there. The Immortal Legacy medal is included.",
+                "Scouter Export: the export button is at the top, and your skill rings and Wild Hunter legion level are added.",
+                "Character Scan reads more HEXA levels and corrects item names that were read wrong.",
+                "Fixed: closing a scan window with X closed the whole app.",
+                "Faster Star Force and Upgrades pages, and the page no longer jumps when you move a slider.",
+            ]),
             ("v1.48", "2027-01-01", [
                 "BossTracker is now called MapleTracker. Your data, settings and shortcuts stay as they are.",
                 "New Character Dev tab with everything about your gear in one place: Character Scan, Flame Calculator, Cubing, Star Force, Upgrades and Scouter Export.",
@@ -7049,8 +7354,10 @@ class BossTrackerApp(QMainWindow):
             # every boss each character runs this week, done or not (Black Mage only once it's ticked, it's monthly)
             max_crystals = sum(self.calculate_weekly_crystal_count(c["id"], self.actual_current_week_key, ignore_completion=True)
                                for c in included_chars)
+            over = max_crystals + bm_week_count - CRYSTALS_PER_WEEK
             self.crystals_sold_label.setText(
-                f"Crystals sold this week: {week_crystal_count + bm_week_count}  •  Estimated max: {max_crystals + bm_week_count}")
+                f"Crystals sold this week: {week_crystal_count + bm_week_count}  •  Estimated max: {max_crystals + bm_week_count}"
+                + (f"  •  {over} over the limit of {CRYSTALS_PER_WEEK}: click Optimize mesos" if over > 0 else ""))
 
             if excluded_chars:
                 excluded_meso = sum(self.calculate_weekly_crystal_meso(c["id"], self.actual_current_week_key) for c in excluded_chars)
@@ -7086,6 +7393,7 @@ class BossTrackerApp(QMainWindow):
                 seren_click_cb=(lambda cid=char["id"]: self.toggle_seren_done(cid)),
                 seren_auto=char.get("seren_auto", False),
                 seren_auto_cb=(lambda cid=char["id"]: self.toggle_seren_auto(cid)),
+                scan_cb=self.toggle_boss_scan, scanning=bool(self._bw and not self._bw["over"] and self._bw["cid"] == char["id"]),
             ), row, 0)
             for col, w in enumerate(weeks, start=1):
                 cell = DynamicCalendarCell(char["id"], w["key"], w["is_current"], self.drop_loot_callback,
@@ -8076,7 +8384,7 @@ class BossTrackerApp(QMainWindow):
         d = self._ranks_dlg = QDialog(self)
         d.setWindowTitle("Connect to the MapleStory ranks")
         d.setStyleSheet("QDialog { background-color: #1a1c20; } QLabel { color: #e0e0e0; font-size: 12px; background: transparent; }")
-        d.resize(900, 640)
+        d.resize(900, 840)
         d.lookup = None
         lay = QVBoxLayout(d)
         text = QLabel("1. Type the in-game name of each character you want to connect.   2. Click <b>Find</b>.   3. Untick wrong ones and click <b>Save</b>."
@@ -8268,6 +8576,472 @@ class BossTrackerApp(QMainWindow):
         else:
             self.seren_completed_weeks.add(key)
         self.save_data()
+        self.update_overview_calendar()
+
+    # --- MESO OPTIMIZER ---
+    def _optimizer_data(self):
+        """(weekly crystals {cid: [(mesos, (boss, name with difficulty))]}, Black Mages done this week, Black Mages still possible), the last two as
+        [(mesos, cid, text)], dearest first. A character that was never marked for Black Mage isn't in the possible ones."""
+        wk, month = self.actual_current_week_key, datetime.now().strftime("%Y-%m")
+        chars = [c for c in self.characters if not c.get("retired") and not self._is_char_excluded_at_week(c["id"], wk)]
+        weekly, done, more = {}, [], []
+
+        def black_mage(cid, entry):
+            size = max(entry.get("party_size", 1), 1)
+            text = f"{entry['difficulty']}, " + ("solo" if size == 1 else f"{size} people")
+            return BOSS_DIFFICULTY_MAP["blackmage"].get(entry["difficulty"], 0) // size, cid, text
+        for c in chars:
+            cid = c["id"]
+            weekly[cid] = [(BOSS_DIFFICULTY_MAP.get(key, {}).get(st["difficulty"], 0) // max(st.get("party_size", 1), 1), (key, f"{raw} ({st['difficulty']})"))
+                           for _p, key, raw, st, _i in self._active_bosses(cid, wk)]
+            done += [black_mage(cid, e) for e in self._blackmage_entries_for_week(cid, wk)]
+            last = self._last_blackmage_record(cid)
+            if last is not None and self._find_blackmage_entry_for_month(cid, month)[1] is None:
+                more.append(black_mage(cid, last))
+        return weekly, sorted(done, key=lambda x: -x[0]), sorted(more, key=lambda x: -x[0])
+
+    def open_meso_optimizer(self):
+        weekly, done, more = self._optimizer_data()
+        names = {c["id"]: c["name"] for c in self.characters}
+        d = self._opt_dialog = QDialog(self)
+        d.setWindowTitle("Optimize mesos")
+        d.setStyleSheet("QDialog { background-color: #1a1c20; } QLabel { color: #e0e0e0; font-size: 12px; background: transparent; }")
+        d.resize(900, 840)
+        lay = QVBoxLayout(d)
+        lay.setContentsMargins(18, 14, 18, 14)
+        top = QHBoxLayout()
+        top.addWidget(QLabel("<b>Black Mages this week</b>"))
+        spin = d.spin = QSpinBox()
+        spin.setRange(len(done), len(done) + len(more))
+        spin.setValue(len(done))
+        spin.setStyleSheet(self._FLAME_COMBO_CSS)
+        spin.setFixedWidth(90)
+        top.addWidget(spin)
+        hint = QLabel(f"<span style='color:#aaaaaa'>{len(done)} already done this week · up to {len(more)} more characters can do it this month</span>")
+        top.addWidget(hint)
+        top.addStretch()
+        lay.addLayout(top)
+        lay.addWidget(QLabel("<b>Bosses you don't want to do</b> <span style='color:#aaaaaa'>· click one to leave it out for everyone. "
+                             "For one character only, click its row in the table.</span>"))
+        have = {boss[0] for x in weekly.values() for _v, boss in x}
+        bosses = [(key, path, raw) for path, key, raw in _boss_files() if key in have]
+        boss_row = QGridLayout()
+        boss_row.setSpacing(4)
+        d.boss_btns = {}
+        for i, (key, path, raw) in enumerate(bosses):
+            b = QPushButton()
+            b.setCheckable(True)
+            b.setFixedSize(42, 42)
+            b.setIcon(QIcon(_scaled_pixmap(path, 34)))
+            b.setIconSize(QSize(34, 34))
+            b.setStyleSheet("QPushButton { background-color: #1a3a26; border: 2px solid #2ecc71; border-radius: 6px; padding: 0; }"
+                            "QPushButton:checked { background-color: #3a1a1a; border: 2px solid #e74c3c; } QPushButton:hover { border-color: #e67e22; }")
+            boss_row.addWidget(b, i // 18, i % 18)
+            d.boss_btns[key] = b
+        boss_row.setColumnStretch(18, 1)
+        lay.addLayout(boss_row)
+        lay.addWidget(QLabel("<b>Bosses you could add</b> <span style='color:#aaaaaa'>· click the ones all your characters can do. The plan uses them only where they earn more.</span>"))
+        add_row = QHBoxLayout()
+        add_row.setSpacing(4)
+        d.add_btns = {}
+        for key, path, raw in [(k, p, raw) for want in EASY_BOSSES for p, k, raw in _boss_files() if k == want]:
+            b = QPushButton()
+            b.setCheckable(True)
+            b.setFixedSize(42, 42)
+            b.setIcon(QIcon(_scaled_pixmap(path, 34)))
+            b.setIconSize(QSize(34, 34))
+            b.setStyleSheet("QPushButton { background-color: #222222; border: 2px solid #3a3a3a; border-radius: 6px; padding: 0; }"
+                            "QPushButton:checked { background-color: #1a2f45; border: 2px solid #3498db; } QPushButton:hover { border-color: #e67e22; }")
+            b.setToolTip(f"{raw}: {_fmt_meso_short(_boss_worth(key))} solo")
+            add_row.addWidget(b)
+            d.add_btns[key] = b
+        add_row.addStretch()
+        lay.addLayout(add_row)
+        head, note = d.head, d.note = QLabel(), QLabel()
+        head.setStyleSheet("font-size: 15px; font-weight: bold; color: #f0c040;")
+        head.setWordWrap(True)
+        note.setWordWrap(True)
+        lay.addWidget(head)
+        lay.addWidget(note)
+        t = d.table = QTableWidget(len(weekly), 5)
+        t.setHorizontalHeaderLabels(["Character", "Crystals", "Mesos", "Black Mage", "Change"])
+        t.verticalHeader().setVisible(False)
+        t.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        t.setSelectionMode(QTableWidget.SelectionMode.NoSelection)
+        t.setWordWrap(True)
+        t.setStyleSheet(self.flame_table.styleSheet())
+        for c, w in enumerate((110, 75, 90, 225)):
+            t.setColumnWidth(c, w)
+        for r in range(len(weekly)):
+            lbl = QLabel()
+            lbl.setWordWrap(True)
+            lbl.setContentsMargins(6, 4, 6, 4)
+            lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)  # a click on it counts as a click on the row
+            t.setCellWidget(r, 4, lbl)
+        t.horizontalHeader().setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
+        lay.addWidget(t, 1)
+        foot = QLabel(f"<span style='color:#888888'><span style='color:#3498db'>Blue</span> = worth adding. <span style='color:#e74c3c'>Red</span> = you don't want to do it. <span style='color:#e67e22'>Orange</span> = pushed out by the limit of {CRYSTALS_PER_WEEK} a week. "
+                      f"Grey = beyond this character's {CRYSTALS_PER_CHAR} dearest. Hover a character to see what it sells. Counts the whole week, "
+                      "bosses you already did included.</span>")
+        foot.setWordWrap(True)
+        lay.addWidget(foot)
+
+        def unwanted(cid, key):
+            return key in self.opt_skip.get("all", ()) or key in self.opt_skip.get(str(cid), ())
+
+        def crystals(cid, adds=True):
+            """This character's bosses, and with adds also the easy ones it could do: those have a third part in the name."""
+            own = {x[1][0] for x in weekly[cid]}
+            return weekly[cid] + [(_boss_worth(key), (key, f"{self._bw_name(key)} ({_default_difficulty(key)})", "add"))
+                                  for key in self.opt_skip.get("add", ()) if adds and key not in own]
+
+        def plan(n, everything=False, adds=True):
+            mages = done + more[:n - len(done)]
+            sold, over14, over180 = _best_crystals(
+                {cid: [x for x in crystals(cid, adds) if everything or not unwanted(cid, x[1][0])] for cid in weekly}, mages)
+            return mages, sold, over14, over180, sum(m[0] for m in mages) + sum(v for x in sold.values() for v, _b in x)
+
+        def show(n):
+            _m, sold0, over14_0, over180_0, total0 = plan(n, adds=False)  # only what is on the lists now
+            mages, sold, over14, over180, total = plan(n)
+            # an easy boss that isn't picked is no news; a boss of your own that isn't, is
+            over14, over180 = ({c: [x for x in got if len(x[1]) < 3] for c, got in o.items()} for o in (over14, over180))
+            out0 = [x for got in over180_0.values() for x in got]
+            have = sum(map(len, sold0.values())) + len(mages) + len(out0)
+            free = CRYSTALS_PER_WEEK - have
+            short = [names[c] for c in weekly if len(sold0[c]) + len(over180_0[c]) < CRYSTALS_PER_CHAR]
+            added = {c: [b[1] for _v, b in got if len(b) > 2] for c, got in sold.items()}
+            # your own bosses that have to go for this plan (those beyond the 14 dearest never sold anyway)
+            gone = {c: [x[1][1] for x in over180[c]] + [x[1][1] for x in over14[c] if x not in over14_0[c]] for c in weekly}
+
+            def by_boss(what, color):
+                who = {}
+                for c, x in what.items():
+                    for b in x:
+                        who.setdefault(b, []).append(names[c])
+                return " · ".join(f"<span style='color:{color}'>{b}</span> on {', '.join(x)}" for b, x in who.items())
+            steps = [f"<b>{label}:</b> {by_boss(what, color)}" for label, what, color in (("Add", added, "#3498db"), ("Leave out", gone, "#e67e22")) if any(what.values())]
+            sells = sum(map(len, sold.values())) + len(mages)
+            if out0:
+                color, text = "#e67e22", f"Not optimized yet: you have {have} crystals, {len(out0)} too many"
+            elif total > total0:
+                color, text = "#f0c040", f"Not optimized yet: you can earn {_fmt_meso_short(total - total0)} more"
+            elif free:
+                color, text = "#f0c040", f"You can sell all {have} crystals for {_fmt_meso_short(total)}, but {free} place{'s' * (free != 1)} of the {CRYSTALS_PER_WEEK} {'is' if free == 1 else 'are'} still free"
+            else:
+                color, text = "#2ecc71", f"Your mesos are optimized: {CRYSTALS_PER_WEEK} crystals for {_fmt_meso_short(total)} with {len(mages)} Black Mage{'s' * (len(mages) != 1)}"
+            if steps:
+                todo = "<br>".join(steps) + f"<br><b>Then you sell {sells} crystals for {_fmt_meso_short(total)} mesos, the most possible with these bosses.</b>"
+            elif free:
+                ideas = ["a Black Mage"] * (n < spin.maximum()) + [f"bosses on a character with fewer than {CRYSTALS_PER_CHAR} ({', '.join(short)})"] * bool(short)
+                todo = "Nothing has to go." + (f" To earn more, add {' or '.join(ideas)}." if ideas else "")
+            else:
+                todo = "You use every place, and nothing has to change."
+            head.setText(f"<span style='color:{color}'>{text}</span>")
+            parts = [todo + "<br>"]
+            extra = [f"{names[c]} ({len(x)})" for c, x in over14_0.items() if x]
+            if extra:
+                parts.append(f"More than {CRYSTALS_PER_CHAR} bosses, so some can't be sold: {', '.join(extra)}.")
+            if any(unwanted(cid, b[0]) for cid, x in weekly.items() for _v, b in x):
+                parts.append(f"Leaving out the bosses you don't want costs {_fmt_meso_short(plan(n, True)[4] - total)}.")
+            if n < spin.maximum():
+                value, cid, text = more[n - len(done)]
+                gain = plan(n + 1)[4] - total
+                parts.append(f"One more Black Mage ({names[cid]}, {text}) " + (f"adds {_fmt_meso_short(gain)}." if gain > 0 else "adds nothing."))
+            note.setText(" ".join(parts))
+            for r, cid in enumerate(weekly):
+                own = [(*m, i < len(done)) for i, m in enumerate(mages) if m[1] == cid]
+                skip = ([("+ " + b, "#3498db") for b in added[cid]] + [(b[1], "#e74c3c") for _v, b in sorted(weekly[cid], reverse=True) if unwanted(cid, b[0])]
+                        + [(b[1], "#e67e22") for _v, b in over180[cid]] + [(b[1], "#888888") for _v, b in over14[cid]])
+                cells = (names[cid], str(len(sold[cid]) + len(own)), _fmt_meso_short(sum(v for v, _b in sold[cid]) + sum(m[0] for m in own)),
+                         " + ".join(m[2] + " ✓" * m[3] for m in own))
+                tip = "Sell: " + ", ".join(f"{b[1]} {_fmt_meso_short(v)}" for v, b in sold[cid]) + "\nClick to pick the bosses this character doesn't do"
+                for c, text in enumerate(cells):
+                    it = QTableWidgetItem(text)
+                    it.setToolTip(tip)
+                    if c:
+                        it.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                    if c == 3:
+                        it.setForeground(QColor("#c080ff"))
+                    t.setItem(r, c, it)
+                lbl = t.cellWidget(r, 4)
+                lbl.setText(", ".join(f"<span style='color:{color}'>{b}</span>" for b, color in skip) or "<span style='color:#2ecc71'>nothing, sell everything</span>")
+                t.setRowHeight(r, max(30, lbl.heightForWidth(max(t.columnWidth(4) - 4, 200)) + 4))
+        def leave_out(who, key, off):
+            """Remember that this boss isn't wanted, for everyone ("all") or one character, or that it could be added ("add").
+            The tracker itself stays as it is."""
+            keys = self.opt_skip.setdefault(str(who), [])
+            if off and key not in keys:
+                keys.append(key)
+            elif not off and key in keys:
+                keys.remove(key)
+            if not keys:
+                self.opt_skip.pop(str(who))
+            self.save_data()
+            refresh()
+
+        def refresh():
+            for key, b in d.add_btns.items():
+                b.setChecked(key in self.opt_skip.get("add", ()))
+            for key, b in d.boss_btns.items():
+                off = key in self.opt_skip.get("all", ())
+                b.setChecked(off)
+                b.setToolTip(f"{self._bw_name(key)}: " + ("left out. Click to do it again" if off else "click to leave it out for everyone"))
+            show(spin.value())
+
+        def pick(r, _c):
+            """The menu of one character: a tick = this character does the boss."""
+            cid = list(weekly)[r]
+            menu = d.menu = QMenu(d)
+            menu.setStyleSheet("QMenu { background-color: #262a30; color: #e0e0e0; } QMenu::item { padding: 5px 24px; } QMenu::item:selected { background-color: #e67e22; }"
+                               " QMenu::item:disabled { color: #666666; }")
+            menu.addAction(f"{names[cid]} does:").setEnabled(False)
+            for value, (key, text, *_add) in sorted(crystals(cid), reverse=True):
+                a = menu.addAction(f"{text}  ·  {_fmt_meso_short(value)}" + ("  (left out for everyone)" if key in self.opt_skip.get("all", ()) else ""))
+                a.setCheckable(True)
+                a.setChecked(not unwanted(cid, key))
+                a.setEnabled(key not in self.opt_skip.get("all", ()))
+                a.triggered.connect(lambda on, k=key: leave_out(cid, k, not on))
+            menu.popup(t.viewport().mapToGlobal(t.visualItemRect(t.item(r, 0)).bottomLeft()))
+        for who, btns in (("all", d.boss_btns), ("add", d.add_btns)):
+            for key, b in btns.items():
+                b.clicked.connect(lambda on, w=who, k=key: leave_out(w, k, on))
+        t.cellClicked.connect(pick)
+        spin.valueChanged.connect(show)
+        d.show()
+        refresh()
+
+    # --- BOSS SCAN: watch the game and fill in the bosses and drops (reading: boss_watch.py) ---
+    def toggle_boss_scan(self, cid):
+        if self._bw and not self._bw["over"]:
+            if self._bw["cid"] != cid:
+                name = next((c["name"] for c in self.characters if c["id"] == self._bw["cid"]), "")
+                QMessageBox.information(self, "Boss scan", f"The scan is running for {name}. Stop it first.")
+                return
+            self._bw_stop()
+            return
+        if self._bw:
+            self._bw["panel"].close()
+        name = next(c["name"] for c in self.characters if c["id"] == cid)
+        panel = QWidget(None, Qt.WindowType.Tool | Qt.WindowType.WindowStaysOnTopHint)
+        panel.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+        panel.setWindowTitle(f"MapleTracker — Bosses: {name}")
+        panel.setStyleSheet("QWidget { background-color: #1a1c20; color: #e0e0e0; font-size: 12px; }"
+                            "QPushButton { background-color: #2a2a2a; border: 1px solid #3a3a3a; border-radius: 4px;"
+                            " padding: 4px 10px; } QPushButton:hover { background-color: #e67e22; }")
+        pl = QVBoxLayout(panel)
+        now = QLabel("Looking for the game…")
+        now.setWordWrap(True)
+        now.setStyleSheet("font-size: 13px; font-weight: bold; color: #f0c040;")
+        rows = QVBoxLayout()
+        rows.setSpacing(2)
+        rest = QLabel("")
+        rest.setWordWrap(True)
+        rest.setStyleSheet("color: #aaaaaa;")
+        mark = QPushButton("Mark this week done")
+        mark.hide()
+        stop = QPushButton("Stop")
+        stop.clicked.connect(lambda _c: self._bw_stop() if not self._bw["over"] else panel.close())
+        pl.addWidget(now)
+        pl.addLayout(rows)
+        for w in (rest, mark, stop):
+            pl.addWidget(w)
+        panel.setFixedWidth(300)
+        area = self._maple_area()
+        scr = (area[0] if area else QApplication.primaryScreen())
+        g, d = scr.geometry(), scr.devicePixelRatio() or 1.0
+        x = g.x() + int((area[1].x() + area[1].width()) / d) + 10 if area else g.x() + g.width()
+        if x + 310 > g.x() + g.width():  # no room beside the game: its left side, where nothing has to be read
+            x = g.x() + 20
+        panel.move(x, g.y() + int(g.height() * 0.3))
+        thread = _BossWatchThread(BOSS_DROPS, self)
+        self._bw = {"cid": cid, "wkey": self.actual_current_week_key, "panel": panel, "now": now, "rows": rows, "rest": rest,
+                    "mark": mark, "stop": stop, "thread": thread, "log": [], "over": False}
+        mark.clicked.connect(lambda _c: self._bw_mark_week())
+        panel.closeEvent = _on_close(self._bw_closed)
+        thread.news.connect(self._bw_news)
+        thread.status.connect(self._bw_status)
+        self.update_overview_calendar()
+        self.showMinimized()
+        panel.show()
+        self._bw_rest()
+        self._bw_hide_from_reading()
+        thread.start()
+
+    def _bw_hide_from_reading(self):
+        """Leave the panel out of screen pictures only while it covers something the scan reads. Anywhere else it can be
+        in your own screenshots."""
+        s, box, r = self._bw, _maple_client_rect(), wintypes.RECT()
+        try:
+            user32, hwnd = ctypes.windll.user32, wintypes.HWND(int(s["panel"].winId()))
+            covers = bool(box and not s["over"] and user32.GetWindowRect(hwnd, ctypes.byref(r)) and any(
+                r.left < box[0] + x + w and r.right > box[0] + x and r.top < box[1] + y + h and r.bottom > box[1] + y
+                for x, y, w, h in boss_watch.read_boxes(*box[2:])))
+            if covers != s.get("hidden"):
+                user32.SetWindowDisplayAffinity(hwnd, 0x11 if covers else 0)
+                s["hidden"] = covers
+        except (AttributeError, OSError):
+            pass
+
+    @staticmethod
+    def _bw_name(key):
+        return next((raw for _p, k, raw in _boss_files() if k == key), key.title())
+
+    def _bw_status(self, st):
+        if not self._bw or self._bw["over"]:
+            return
+        self._bw_hide_from_reading()
+        self._bw["now"].setText(
+            "I can't see the game. Open MapleStory." if st is None else
+            "Watching. Go to a boss. Keep the minimap open: I read the map name there." if not st else
+            f"{self._bw_name(st[0])} ({st[1]}): " + ("practice mode, this one doesn't count." if st[2] == "practice" else "waiting for the fight." if st[2] == "before" else "cleared. Pick up your drops." if st[2] else "fighting"))
+
+    def _bw_news(self, events):
+        s = self._bw
+        if not s or s["over"]:
+            return
+        for ev in events:
+            done = self._bw_boss(*ev[1:]) if ev[0] == "boss" else self._bw_drop(*ev[1:])
+            if done:
+                s["log"].append(done)
+                row = QWidget()
+                rl = QHBoxLayout(row)
+                rl.setContentsMargins(0, 0, 0, 0)
+                pic, text, undo = QLabel(), QLabel(done[1]), QPushButton("✕")
+                pic.setPixmap(_scaled_pixmap(done[0], 24))
+                pic.setFixedWidth(28)
+                undo.setFixedWidth(26)
+                undo.setStyleSheet("padding: 1px;")
+                undo.setToolTip("This is wrong: take it back")
+                undo.clicked.connect(lambda _c, e=done, r=row: self._bw_undo(e, r))
+                rl.addWidget(pic)
+                rl.addWidget(text, 1)
+                rl.addWidget(undo)
+                s["rows"].addWidget(row)
+        self.save_data()
+        self.update_overview_calendar()
+        self.update_boss_schedule_calendar()
+        self._bw_rest()
+
+    def _bw_boss(self, key, diff):
+        """Save a cleared boss. Returns [picture, text, undo] for the list, or None if this scan or an earlier one had it already."""
+        s = self._bw
+        cid, wkey = s["cid"], s["wkey"]
+        path = next((p for p, k, _r in _boss_files() if k == key), None)
+        seen = self.boss_scans.setdefault(f"{cid}|{wkey}", [])
+        mark = f"{key}|{diff}"
+        if path is None or mark in seen:
+            return None
+        before = copy.deepcopy(self.saved_boss_clears.get((cid, wkey)))
+        text, added = f"{self._bw_name(key)} ({diff})", ""
+        if key in MONTHLY_BOSSES:
+            month = datetime.now().strftime("%Y-%m")
+            if self._find_blackmage_entry_for_month(cid, month)[1] is None:
+                self.saved_boss_clears.setdefault((cid, wkey), []).append(
+                    {"path": path, "difficulty": diff, "party_size": (self._last_blackmage_record(cid) or {}).get("party_size", 1),
+                     "is_deleted_marker": False, "month": month})
+        else:
+            state, _inh = self.resolve_boss_state_at_week(cid, wkey, path)
+            gone = not state or state.get("is_deleted_marker", False)
+            if gone or state["difficulty"] != diff:
+                added = " · added to your list" if gone else f" · was {state['difficulty']}"
+                self._upsert_stamp(cid, wkey, path, {} if gone else dict(state), difficulty=diff, is_deleted_marker=False)
+        seen.append(mark)
+        self._resolve_cache.clear()
+        week, seren_before, done_before = f"{cid}|{wkey}", f"{cid}|{wkey}" in self.seren_completed_weeks, f"{cid}|{wkey}" in self.char_completed_weeks
+        if key == "seren":
+            self.seren_completed_weeks.add(week)
+        if self._bw_all_done():
+            self.char_completed_weeks.add(week)
+            self._auto_complete_seren(cid)
+
+        def undo():
+            if mark in seen:
+                seen.remove(mark)
+            now_list = [b for b in self.saved_boss_clears.get((cid, wkey), []) if b["path"] != path]
+            now_list += [b for b in before or [] if b["path"] == path]
+            if now_list:
+                self.saved_boss_clears[(cid, wkey)] = now_list
+            else:
+                self.saved_boss_clears.pop((cid, wkey), None)
+            if not done_before:
+                self.char_completed_weeks.discard(week)
+            if not seren_before and (key == "seren" or (not done_before and self._seren_follows_done(cid) and not any(m.startswith("seren|") for m in seen))):
+                self.seren_completed_weeks.discard(week)
+        return [path, "✓ " + text + added, undo]
+
+    def _bw_drop(self, key, diff, item):
+        s = self._bw
+        at, boss_key = (s["cid"], s["wkey"]), f"{key}|{diff}"
+        path = next((os.path.join(ITEMS_ASSETS_DIR, f) for f in sorted(os.listdir(ITEMS_ASSETS_DIR)) if f.lower() == f"{item.lower()}.png"), None)
+        items = self.saved_item_drops.setdefault(at, [])
+        if path is None or any(i.get("boss_key") == boss_key and os.path.basename(i["path"]).lower() == os.path.basename(path).lower() for i in items):
+            return None
+        new = {"path": path, "checked": False, "boss_key": boss_key}
+        items.append(new)
+
+        def undo():
+            left = [i for i in self.saved_item_drops.get(at, []) if i is not new]
+            self.saved_item_drops[at] = left
+        return [path, f"★ {item}", undo]
+
+    def _bw_undo(self, entry, row):
+        entry[2]()
+        row.deleteLater()
+        self._bw["log"].remove(entry)
+        self.save_data()
+        self.update_overview_calendar()
+        self.update_boss_schedule_calendar()
+        self._bw_rest()
+
+    def _bw_missing(self):
+        """Names of this character's weekly bosses that no scan saw cleared this week."""
+        s = self._bw
+        seen = {m.split("|")[0] for m in self.boss_scans.get(f"{s['cid']}|{s['wkey']}", [])}
+        return [raw for _p, key, raw, _st, _i in self._active_bosses(s["cid"], s["wkey"]) if key not in seen]
+
+    def _bw_all_done(self):
+        """Every weekly boss was seen cleared. A Seren you run with a party may still be open: it has its own tick on the card."""
+        left = self._bw_missing()
+        seren = self._seren_state(self._bw["cid"])
+        return not left or (bool(seren) and seren.get("party_size", 1) > 1 and [x.lower() for x in left] == ["seren"])
+
+    def _bw_rest(self):
+        s = self._bw
+        left = self._bw_missing()
+        total = len(self._active_bosses(s["cid"], s["wkey"]))
+        done = f"{s['cid']}|{s['wkey']}" in self.char_completed_weeks
+        s["rest"].setText(f"{total - len(left)} of {total} bosses this week." + (f" Left: {', '.join(left)}." if left else "")
+                          + (" Week marked done." if done else ""))
+        s["mark"].setVisible(s["over"] and bool(left) and not done)
+        s["panel"].adjustSize()
+
+    def _bw_mark_week(self):
+        s = self._bw
+        if f"{s['cid']}|{s['wkey']}" not in self.char_completed_weeks:
+            self.char_completed_weeks.add(f"{s['cid']}|{s['wkey']}")
+            self._auto_complete_seren(s["cid"])
+            self.save_data()
+            self.update_overview_calendar()
+        self._bw_rest()
+
+    def _bw_stop(self):
+        """Stop watching; the panel stays with the list until it's closed."""
+        s = self._bw
+        s["over"], s["thread"].stopped = True, True
+        s["thread"].wait(3000)
+        self._bw_hide_from_reading()
+        bosses = sum(e[1].startswith("✓") for e in s["log"])
+        s["now"].setText(f"Stopped. Saved {bosses} boss{'' if bosses == 1 else 'es'} and {len(s['log']) - bosses} drop{'' if len(s['log']) - bosses == 1 else 's'}.")
+        s["stop"].setText("Close")
+        self.update_overview_calendar()
+        self._bw_rest()
+        self.showNormal()
+
+    def _bw_closed(self):
+        if self._bw and not self._bw["over"]:
+            self._bw_stop()
+        self._bw = None
         self.update_overview_calendar()
 
     def toggle_char_complete(self, char_id):
@@ -10757,7 +11531,7 @@ class BossTrackerApp(QMainWindow):
         panel.resize(340, 150 + 18 * len(f["queue"]))
         g = screen.geometry()
         panel.move(g.x() + g.width() - panel.width() - 30, g.y() + 60)
-        panel.closeEvent = lambda e: (e.accept(), self._full_scan_finish(stopped=True) if self._full else None)
+        panel.closeEvent = _on_close(lambda: self._full_scan_finish(stopped=True) if self._full else None)
         f["panel"] = panel
         panel.show()
         self._full_scan_show()
@@ -11474,7 +12248,7 @@ class BossTrackerApp(QMainWindow):
         self.cube_table.setHorizontalHeaderLabels(heads)
         self.cube_ways_lbl = small("", wrap=True)
         self.cube_ways_table = QTableWidget(0, 7)
-        self.cube_ways_table.setHorizontalHeaderLabels(["Exact lines", "Share"] + [f"{c}: {x}" for c in CUBES for x in ("chance", "avg cubes")] + ["Damage vs now"])
+        self.cube_ways_table.setHorizontalHeaderLabels(["Exact lines", "Share"] + [f"{c}: {x}" for c in CUBES for x in ("chance", "avg cubes")] + ["Final damage vs now"])
         for t, widths in ((self.cube_ways_table, ((1, 70),)), (self.cube_table, ((0, 150),))):
             t.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
             for c, w in widths:
@@ -11771,7 +12545,7 @@ class BossTrackerApp(QMainWindow):
         rows = self._up_all(cid, ("cube",))
         best = sorted((r for r in rows or [] if not r["skipped"]), key=lambda r: r["per"])
         self.cube_best_lbl.setText(
-            "Best value first: the average price of the next better roll and the boss damage it adds. Click one to open it." if best else
+            "Best value first: the average price of the next better roll and the final damage it adds. Click one to open it." if best else
             "No better roll to cube for." if rows is not None else
             "To see what is best to cube, this needs your items and stats: open <b>Character Scan</b> and click <b>▶ Full scan</b>.")
         self._fill_tiles(self.cube_best_grid, [
@@ -11820,7 +12594,7 @@ class BossTrackerApp(QMainWindow):
             tile.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
             tile.customContextMenuRequested.connect(lambda _p, s=slot: on_right(s))
             cost = QLabel(caption)
-            cost.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            cost.setAlignment(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop)
             cost.setStyleSheet("color: #e0e0e0; font-size: 12px; font-weight: bold;")
             box = QWidget()
             bl = QVBoxLayout(box)
@@ -11834,6 +12608,391 @@ class BossTrackerApp(QMainWindow):
                 arrow = QLabel("›")
                 arrow.setStyleSheet("color: #8a909a; font-size: 24px; font-weight: bold;")
                 g.addWidget(arrow, r, c * 2 + 1, alignment=Qt.AlignmentFlag.AlignVCenter)
+
+    # ── Inventory tab (Character Dev): spare items, Star Cores and boss pieces, read from the Inventory and the Use bag ──
+    _INV_STEPS = {"equip": "Inventory: open the Equip tab", "bag": "Inventory > Use: open the bag, then its Bosses tab", "etc": "Inventory: open the Etc. tab",
+                  "points": "Boss list: open Trace Restoration"}
+
+    def build_inv_page(self):
+        self._inv, self._inv_loading = None, False  # _inv: scan state while one runs
+        page = QWidget()
+        page.setStyleSheet("background-color: #121212;")
+        sc = QScrollArea()
+        sc.setWidgetResizable(True)
+        sc.setStyleSheet("background: transparent; border: none;")
+        cont = QWidget()
+        cont.setStyleSheet("background-color: #121212;")
+        lay = QVBoxLayout(cont)
+        lay.setContentsMargins(20, 14, 20, 14)
+        lay.setSpacing(10)
+
+        def h(text):
+            lbl = QLabel(text)
+            lbl.setStyleSheet("color: #e67e22; font-size: 15px; font-weight: bold;")
+            lay.addWidget(lbl)
+
+        def small(text, wrap=False):
+            lbl = QLabel(text)
+            lbl.setStyleSheet("color: #aaaaaa; font-size: 12px;")
+            lbl.setWordWrap(wrap)
+            return lbl
+        row = QHBoxLayout()
+        self.inv_char_combo = QComboBox()
+        self.inv_char_combo.setMinimumWidth(200)
+        self.inv_char_combo.setStyleSheet(self._FLAME_COMBO_CSS)
+        self.inv_char_combo.currentIndexChanged.connect(lambda _i: None if self._inv_loading else self._inv_refresh())
+        scan = QPushButton("▶ Scan inventory")
+        scan.setStyleSheet(self.flame_scan_btn.styleSheet())
+        scan.clicked.connect(lambda _c: self._inv_start())
+        self.inv_status = small("", wrap=True)
+        row.addWidget(small("Character:"))
+        row.addWidget(self.inv_char_combo)
+        row.addSpacing(16)
+        row.addWidget(scan)
+        row.addWidget(self.inv_status, 1)
+        lay.addLayout(row)
+        h("Star Cores, crystals, restoration points and boss pieces")
+        g = QGridLayout()
+        g.setHorizontalSpacing(14)
+        g.setVerticalSpacing(8)
+        self.inv_spins, self.inv_icons = {}, {}
+        for r, group in enumerate((inv.RESOURCES, inv.PIECES, inv.FRAGMENTS)):
+            for c, (key, (name, *_rest)) in enumerate(group.items()):
+                icon, spin = QLabel(), QSpinBox()
+                icon.setFixedSize(36, 36)
+                spin.setRange(0, 99999)
+                spin.setFixedWidth(84)
+                spin.setStyleSheet(self._FLAME_COMBO_CSS)
+                for w in (icon, spin):
+                    w.setToolTip(name)
+                spin.valueChanged.connect(lambda v, k=key: self._inv_typed(k, v))
+                box = QHBoxLayout()
+                box.setSpacing(4)
+                box.addWidget(icon)
+                box.addWidget(spin)
+                g.addLayout(box, r, c)
+                self.inv_spins[key], self.inv_icons[key] = spin, icon
+        box, points = QHBoxLayout(), QSpinBox()
+        points.setRange(0, 5000)
+        points.setFixedWidth(84)
+        points.setStyleSheet(self._FLAME_COMBO_CSS)
+        points.setToolTip("Trace Restoration points (shared by your whole world, at most 5,000)")
+        points.valueChanged.connect(lambda v: self._inv_typed("points", v))
+        p = QLabel("P")
+        p.setFixedSize(36, 36)
+        p.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        p.setStyleSheet("color: #ff5a6e; font-size: 18px; font-weight: bold;")
+        p.setToolTip(points.toolTip())
+        box.setSpacing(4)
+        box.addWidget(p)
+        box.addWidget(points)
+        g.addLayout(box, 0, len(inv.RESOURCES))
+        self.inv_spins["points"] = points
+        g.setColumnStretch(len(inv.PIECES), 1)
+        lay.addLayout(g)
+        self.inv_sum_lbl = small("", wrap=True)
+        lay.addWidget(self.inv_sum_lbl)
+        h("Your spares")
+        lay.addWidget(small("A spare is what one boom costs. Cores, crystals, points and pieces are shared: using one on an item takes it away from the others. "
+                            "Click an item you wear to open it in Star Force.", wrap=True))
+        heads = ("", "Item", "Copies", "Traces", "Star Cores", "Crystals or pieces", "Points", "All spares", "You wear", "Chance with copies", "Chance with all spares")
+        t = self.inv_table = QTableWidget(0, len(heads))
+        t.setHorizontalHeaderLabels(heads)
+        for c, tip in ((2, "In your bag without Unique or Legendary potential"), (3, "Boomed items waiting to be restored. Each needs a spare or a core itself."),
+                       (4, "Cores you have, plus the ones your specks can make"), (5, "Items you can get for Whisper Crystals or boss pieces"),
+                       (6, "How many restores your Trace Restoration points pay for"),
+                       (9, "Chance to reach the goal before your copies run out"), (10, "The same when every core, crystal, piece and point you have goes into this item")):
+            t.horizontalHeaderItem(c).setToolTip(tip)
+        t.setStyleSheet(self.flame_table.styleSheet())
+        t.verticalHeader().setVisible(False)
+        t.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        t.setSelectionMode(QTableWidget.SelectionMode.NoSelection)
+        t.setIconSize(QSize(34, 34))
+        t.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)  # every row visible; the page scrolls
+        t.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+        t.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        t.cellClicked.connect(self._inv_clicked)
+        lay.addWidget(t)
+        lay.addStretch()
+        sc.setWidget(cont)
+        QVBoxLayout(page).addWidget(sc)
+        page.layout().setContentsMargins(0, 0, 0, 0)
+        self._inv_idx = self.view_stack.count()
+        self.view_stack.addWidget(page)
+        self._tab_buttons[self._inv_idx] = self.tab_inv
+        self.tab_inv.clicked.connect(lambda _c: self.switch_global_tab(self._inv_idx))
+
+    def update_inv_page(self):
+        cur = self.inv_char_combo.currentData()
+        if cur is None:
+            cur = self.gear_char_combo.currentData()
+        self._inv_loading = True
+        self.inv_char_combo.clear()
+        for c in self.characters:
+            self.inv_char_combo.addItem(c["name"] + (" (retired)" if c.get("retired") else ""), c["id"])
+        self.inv_char_combo.setCurrentIndex(max(self.inv_char_combo.findData(cur), 0))
+        self._inv_loading = False
+        self._inv_refresh()
+
+    def _gear_scan_spares(self):
+        """The Spares button of Character Scan: the inventory scan, for the character picked there."""
+        cid = self.gear_char_combo.currentData()
+        if cid is None or self._inv is not None or self._sc is not None or self._gear is not None:
+            return
+        self.tab_inv.click()
+        self.inv_char_combo.setCurrentIndex(self.inv_char_combo.findData(cid))
+        self._inv_start()
+
+    def _inv_typed(self, key, n):
+        cid = self.inv_char_combo.currentData()
+        if self._inv_loading or cid is None:
+            return
+        self.char_inventory.setdefault(cid, {"gear": {}, "have": {}}).setdefault("have", {})[key] = n
+        self.save_data()
+        self._inv_fill(cid)
+
+    def _inv_refresh(self):
+        cid = self.inv_char_combo.currentData()
+        rec = self.char_inventory.get(cid, {})
+        self._inv_loading = True
+        for key, spin in self.inv_spins.items():
+            spin.setValue(rec.get("have", {}).get(key) or 0)
+            if key == "points":
+                continue
+            pm = QPixmap()
+            if key == "bellona":
+                pm.loadFromData(inv.bellona_png().getvalue())
+            else:
+                pm = QPixmap(_cached_icon({**inv.RESOURCES, **inv.PIECES, **inv.FRAGMENTS}[key][1]) or "")
+            self.inv_icons[key].setPixmap(pm)
+        self._inv_loading = False
+        if self._inv is None:
+            self.inv_status.setText("Add a character on the main page first." if cid is None else f"Last scan: {rec['scanned']}" if rec.get("scanned") else
+                                    "Open your Inventory in the game and make it wide (all 6 tabs in one row), then click Scan inventory.")
+        self._inv_fill(cid)
+
+    def _inv_worn(self, cid):
+        """{item as the inventory scan calls it: slot} of the gear the character wears."""
+        st, out, plain = self._flame_setup(cid), {}, lambda t: re.sub("[^a-z]", "", t.lower())
+        known = {plain(n): n for n in [*inv.GEAR, *inv.DAWN, *inv.PITCHED] + [n for items in FLAME_ITEMS.values() for n, _lv in items]}
+        for slot, gear in self.char_gear.get(cid, {}).items():
+            name = re.sub(r"^Eternal \w+ Shoulder$", "Eternal Shoulder", gear.get("name", ""))
+            name = st["slots"].get(slot, {}).get("item") or known.get(plain(name), name)
+            if name and slot in SF_SLOTS and slot != "Weapon":
+                out[name] = slot
+        return out
+
+    def _inv_fill(self, cid):
+        rec, t = self.char_inventory.get(cid, {}), self.inv_table
+        have, gear = rec.get("have", {}), rec.get("gear", {})
+        n = lambda k: have.get(k) or 0
+        plain = n("star_core") + n("speck") // 200
+        parts = {part: inv.extra_spares(item, have)[1] for part, item in (("upper", "Eternal Hat"), ("lower", "Eternal Cape"))}
+        self.inv_sum_lbl.setText(
+            f"Your specks and cores make <b>{plain}</b> Star Cores. With Shining Star Specks you can have up to <b>{inv.extra_spares('Daybreak Pendant', have)[0]}</b> Dawn "
+            f"or <b>{inv.extra_spares('Berserked', have)[0]}</b> Pitched ones.<br>Your crystals buy <b>{n('dawn_crystal') // inv.CRYSTALS['dawn']}</b> Dawn "
+            f"and <b>{n('pitched_crystal') // inv.CRYSTALS['pitched']}</b> Pitched items. Your boss pieces make <b>{parts['upper']}</b> Eternal hats, tops, bottoms or shoulders "
+            f"and <b>{parts['lower']}</b> shoes, gloves or capes.")
+        worn = self._inv_worn(cid) if cid is not None else {}
+        if worn:
+            self._up_sync(cid)
+        rows = []
+        for item in {**gear, **worn}:
+            g, (cores, bought), points = gear.get(item, {}), inv.extra_spares(item, have), inv.restores(item, have)
+            copies = g.get("copies", 0)
+            if g or cores or bought or points:
+                rows.append((item, worn.get(item), g, copies, cores, bought, points))
+        rows.sort(key=lambda r: (r[1] is None, -sum(r[3:]), r[0]))
+        t.setRowCount(len(rows))
+        for i, (item, slot, g, copies, cores, bought, points) in enumerate(rows):
+            total, now, odds = copies + cores + bought + points, "", ("", "")
+            if slot:
+                now, odds = self._inv_odds(slot, copies, total)
+            good = g.get("good", 0)
+            cells = ("", item, f"{copies}" + (f"  (+{good} good)" if good else ""), g.get("traces") or "", cores or "", bought or "", points or "", total, now, *odds)
+            for c, text in enumerate(cells):
+                cell = QTableWidgetItem(str(text))
+                if c > 1:
+                    cell.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                if c == 0:
+                    path = self._inv_picture(cid, item, slot)
+                    if path:
+                        cell.setIcon(QIcon(_scaled_pixmap(path, 34)))
+                    cell.setData(Qt.ItemDataRole.UserRole, slot)
+                if c == 2 and good:
+                    cell.setToolTip(f"{good} more with Unique or Legendary potential: probably gear you use, so not counted as a spare")
+                if slot is None:
+                    cell.setForeground(QColor("#8a909a"))
+                t.setItem(i, c, cell)
+            t.setRowHeight(i, 40)
+        t.setFixedHeight(t.horizontalHeader().sizeHint().height() + 40 * len(rows) + 4)
+
+    def _inv_picture(self, cid, item, slot):
+        ids = {**inv.GEAR, "Eternal Shoulder": inv.SHOULDERS.get(FLAME_JOB_CLASS.get(self._flame_setup(cid)["job"], "W")[:1])}
+        return _flame_display_icon(item, self._flame_setup(cid)["job"]) or _cached_icon(ids.get(item)) or (self._gear_icon(cid, slot) if slot else None)
+
+    def _inv_odds(self, slot, copies, total):
+        """("★ 23 → 24", (chance to get there with the copies, with all spares)) for a worn item."""
+        rec = self._sf_rec(slot)
+        goal = rec["goal"] or rec["stars"] + 1
+        if goal > rec["max"]:
+            return f"★ {rec['stars']} (max)", ("", "")
+        need = _sf_luck(rec["from"], self._sf_result(rec, goal)["steps"], 0, _SF_PERCENT)[1]
+        return f"★ {rec['stars']} → {goal}" + " · ladder" * rec["ladder"], tuple(_sf_chance_text(_sf_chance(need, n - rec["ladder"])) for n in (copies, total))
+
+    def _inv_clicked(self, row, _col):
+        slot = self.inv_table.item(row, 0).data(Qt.ItemDataRole.UserRole)
+        if slot:
+            cid = self.inv_char_combo.currentData()
+            self.tab_sf.click()
+            self.sf_char_combo.setCurrentIndex(self.sf_char_combo.findData(cid))
+            self._sf_select(slot)
+
+    # the guided scan: you open the pages in any order, each is done once two reads in a row are the same
+    def _inv_start(self):
+        cid = self.inv_char_combo.currentData()
+        if cid is None or self._inv is not None or self._sc is not None or self._gear is not None:
+            return
+        st = self._flame_setup(cid)
+        if st.get("no_class"):
+            self.inv_status.setText("Pick the character's class on Character Scan first: the scan needs it to know your gear.")
+            return
+        from concurrent.futures import ThreadPoolExecutor
+        pool = ThreadPoolExecutor(max_workers=1)
+        panel = QWidget(None, Qt.WindowType.Tool | Qt.WindowType.WindowStaysOnTopHint)
+        panel.setWindowTitle("MapleTracker — Inventory scan")
+        panel.setStyleSheet("QWidget { background-color: #1a1c20; color: #e0e0e0; font-size: 12px; }"
+                            "QPushButton { background-color: #2a2a2a; border: 1px solid #3a3a3a; border-radius: 4px;"
+                            " padding: 4px 10px; } QPushButton:hover { background-color: #e67e22; }")
+        pl = QVBoxLayout(panel)
+        now, lst = QLabel(""), QLabel("")
+        now.setWordWrap(True)
+        now.setStyleSheet("font-size: 13px; font-weight: bold; color: #f0c040;")
+        lst.setTextFormat(Qt.TextFormat.RichText)
+        stop = QPushButton("Finish now")
+        stop.setToolTip("Keep the pages that are done and leave the others as they were")
+        stop.clicked.connect(lambda _c: self._inv_finish())
+        for w in (now, lst, stop):
+            pl.addWidget(w)
+        panel.resize(380, 200)
+        area = self._maple_area()
+        scr = (area[0] if area else QApplication.primaryScreen()).geometry()
+        panel.move(scr.x() + scr.width() - panel.width() - 30, scr.y() + 60)
+        panel.closeEvent = _on_close(lambda: self._inv_finish() if self._inv else None)
+        timer = QTimer(self)
+        timer.setSingleShot(True)
+        timer.timeout.connect(self._inv_poll)
+        self._inv = {"cid": cid, "pool": pool, "refs": pool.submit(_inv_refs, st["job"]), "panel": panel, "now": now, "list": lst, "timer": timer,
+                     "last": {}, "done": {}, "future": None}
+        self.showMinimized()
+        panel.show()
+        self._inv_show("Getting the item pictures ready…")
+        timer.start(400)
+
+    def _inv_show(self, note=""):
+        s = self._inv
+        nxt = next((k for k in self._INV_STEPS if k not in s["done"]), None)
+        s["list"].setText("<br>".join(
+            (f"<span style='color:#2ecc71'>✓</span> <span style='color:#aaaaaa'>{t} ({len(s['done'][k])} found)</span>" if k in s["done"] else
+             f"<span style='color:#f0c040'>▶</span> <b>{t}</b>" if k == nxt else f"· <span style='color:#aaaaaa'>{t}</span>") for k, t in self._INV_STEPS.items()))
+        s["now"].setText(note or self._INV_STEPS.get(nxt, ""))
+
+    def _inv_poll(self):
+        s = self._inv
+        if not s:
+            return
+        try:
+            wait = self._inv_step(s)
+        except Exception as e:  # never leave a minimised app and a dead panel
+            if self._inv:
+                self._inv_show(f"Problem reading the screen: {e}")
+            wait = 1500
+        if self._inv:
+            s["timer"].start(wait)
+
+    def _inv_step(self, s):
+        """One look at the screen; gives the time until the next one."""
+        if not s["refs"].done():
+            return 200
+        if s["future"] is not None:
+            step, fut = s["future"]
+            if not fut.done():
+                return 100
+            s["future"], read = None, fut.result()
+            if any(v is None for v in read.values()):
+                self._inv_show("A number is covered. Move your mouse off the items.")
+            elif s["last"].get(step) == read:
+                s["done"][step] = read
+                self._inv_show()
+                if len(s["done"]) == len(self._INV_STEPS):
+                    self._inv_finish()
+            else:
+                s["last"][step] = read
+            return 250
+        gear, stuff, _missing = s["refs"].result()
+        c = _maple_window_center()
+        first = _screen_for_physical_point(*c) if c else None
+        note = ""
+        for screen in ([first] if first else []) + [x for x in QApplication.screens() if x is not first]:
+            rgb = _qpixmap_to_rgb(screen.grabWindow(0))
+            for which, size in (("inventory", (800, 540)), ("bag", (360, 650)), ("points", (410, 365))):
+                t = _inv_title(rgb, which)
+                if t is None:
+                    continue
+                if which == "bag":
+                    step = "bag" if inv.bosses_tab(rgb, t) else None
+                    hint = "" if step else "Click Bosses in the bag."
+                elif which == "points":
+                    step, hint = "points", ""
+                else:
+                    tab = inv.open_tab(rgb, t)
+                    step, hint = {0: "equip", 2: "etc"}.get(tab), "Make the Inventory window wide, so all 6 tabs are in one row." if tab is None else ""
+                if step is None or step in s["done"]:
+                    note = note or hint
+                    continue
+                box = QRect(t[0] - 10, t[1] - 10, *size)
+                if self._sc_keep_panel_clear(screen, box, s["panel"]):
+                    return 250  # the panel was over the game window: look again without it
+                if (t[1] + 270 > rgb.shape[0] or t[0] + 220 > rgb.shape[1]) if which == "points" else len(inv.slots(rgb, t, which)) != (128 if which == "inventory" else 40):
+                    note = "Move the window so all of it is on the screen."
+                    continue
+                self._show_scan_box(screen, box, hold=True, text="Reading this page")
+                self._inv_show("Reading… keep your mouse off the items.")
+                _sc_debug_save("inv_" + step, rgb[max(0, box.y()):box.y() + box.height(), max(0, box.x()):box.x() + box.width()])
+                s["future"] = step, (s["pool"].submit(inv.read_equip, rgb, t, gear) if step == "equip" else s["pool"].submit(_inv_points, rgb, t) if step == "points" else
+                                     s["pool"].submit(inv.read_counts, rgb, t, which, stuff))
+                return 100
+        self._inv_show(note)
+        return 700
+
+    def _inv_finish(self):
+        s, self._inv = self._inv, None
+        if not s:
+            return
+        s["timer"].stop()
+        s["pool"].shutdown(wait=False, cancel_futures=True)
+        s["panel"].closeEvent = lambda e: e.accept()
+        s["panel"].close()
+        if getattr(self, "_scan_box", None) is not None:
+            self._scan_box.hide()
+        self.showNormal()
+        self.activateWindow()
+        done, rec = s["done"], self.char_inventory.setdefault(s["cid"], {"gear": {}, "have": {}})
+        if "equip" in done:
+            rec["gear"] = done["equip"]
+        for step, keys in (("bag", [*inv.PIECES, *inv.FRAGMENTS]), ("etc", inv.RESOURCES), ("points", ("points",))):
+            if step in done:  # what isn't on the page, you don't have
+                rec.setdefault("have", {}).update({k: done[step].get(k, 0) for k in keys})
+        if done:
+            rec["scanned"] = self._today_str()
+            for typed in self.char_star_setups.get(s["cid"], {}).values():  # the scan is newer than what was typed on the Star Force tab
+                typed.pop("have", None)
+            self.save_data()
+        self.update_inv_page()
+        missing = s["refs"].result()[2] if s["refs"].done() and not s["refs"].cancelled() and not s["refs"].exception() else 0
+        left = [t for k, t in self._INV_STEPS.items() if k not in done]
+        self.inv_status.setText(("Scan done." if not left else f"{len(done)} of {len(self._INV_STEPS)} pages read. Not read: {'; '.join(left)}.")
+                                + (f" {missing} item pictures couldn't be downloaded, so those items are missing. Check your internet and scan again." if missing else ""))
 
     # ── Character scan tab (Character Dev): every equipped item's stars, flame and potential ──
     def build_gear_page(self):
@@ -11876,7 +13035,8 @@ class BossTrackerApp(QMainWindow):
                 ("▶ Full scan", "Items, then stats, then the HEXA Matrix", lambda: self._gear_start(stats=True)),
                 ("Items", "Only the Equipment window: items, stars, flames and potentials", lambda: self._gear_start()),
                 ("Stats", "Only the STAT window and the boxes of your main stats and ATT", lambda: self._gear_scan_stats("stats")),
-                ("HEXA", "Only the HEXA Matrix", lambda: self._gear_scan_stats("hexa"))):
+                ("HEXA", "Only the HEXA Matrix", lambda: self._gear_scan_stats("hexa")),
+                ("Spares", "Only your spares: the Inventory, the bag with boss pieces and the Trace Restoration points", lambda: self._gear_scan_spares())):
             b = self.gear_scan_btns[name] = QPushButton(name)
             b.setStyleSheet(self.flame_scan_btn.styleSheet())
             b.setToolTip(tip)
@@ -12235,6 +13395,11 @@ class BossTrackerApp(QMainWindow):
         """This character's boss-fight buffs: its class's own skills plus the buffs clicked in the table."""
         return _add_buffs(self._class_buffs(cid) or {}, _table_buffs(self._buff_levels()))
 
+    def _set_wild_hunter(self, level):
+        """Level of the account's Wild Hunter (0 = not filled in), for the Scouter export."""
+        self.equiv_options["wildhunter"] = min(max(int(level), 0), 300)
+        self.save_data()
+
     def _buff_levels(self):
         return {**BUFF_DEFAULT, **self.equiv_options.get("buffs", {})}
 
@@ -12553,7 +13718,7 @@ class BossTrackerApp(QMainWindow):
         if cid is None:
             self.gear_status.setText("Add a character on the main page first.")
             return
-        if self._gear is not None or self._sc is not None:
+        if self._gear is not None or self._sc is not None or self._inv is not None:
             return
         from concurrent.futures import ThreadPoolExecutor
         s = self._gear = {"cid": cid, "queue": list(slots or GEAR_SLOTS), "done": {}, "skipped": [], "equip": None,
@@ -12591,7 +13756,7 @@ class BossTrackerApp(QMainWindow):
         area = self._maple_area()
         scr = (area[0] if area else QApplication.primaryScreen()).geometry()
         panel.move(scr.x() + scr.width() - panel.width() - 30, scr.y() + 60)
-        panel.closeEvent = lambda e: (e.accept(), self._gear_finish(stopped=True) if self._gear else None)
+        panel.closeEvent = _on_close(lambda: self._gear_finish(stopped=True) if self._gear else None)
         s["panel"] = panel
         self.showMinimized()
         panel.show()
@@ -12969,6 +14134,27 @@ class BossTrackerApp(QMainWindow):
         self.sf_goal_spin.setStyleSheet(self._FLAME_COMBO_CSS)
         cl.addWidget(self.sf_goal_lbl, 4, 0)
         cl.addWidget(self.sf_goal_spin, 4, 1)
+        self.sf_have_spin = QSpinBox()
+        self.sf_have_spin.setRange(-1, 999)
+        self.sf_have_spin.setKeyboardTracking(False)
+        self.sf_have_spin.setStyleSheet(self._FLAME_COMBO_CSS)
+        cl.addWidget(small("Spares you have"), 5, 0)
+        cl.addWidget(self.sf_have_spin, 5, 1)
+        self.sf_ladder_chk = QCheckBox("Ladder: tap a copy, keep this one")
+        self.sf_ladder_chk.setStyleSheet("QCheckBox { color: #e0e0e0; font-size: 12px; background: transparent; border: none; }")
+        self.sf_ladder_chk.setToolTip("You don't tap the item you wear. You tap another copy on the side until it has more stars, then wear that one.\n"
+                                      "A boom only costs the copy, and your item keeps its stars.")
+        cl.addWidget(self.sf_ladder_chk, 6, 0, 1, 2)
+        self.sf_side_spin, self.sf_side_lbl = QSpinBox(), small("Stars on the copy")
+        self.sf_side_spin.setRange(0, 29)
+        self.sf_side_spin.setKeyboardTracking(False)
+        self.sf_side_spin.setStyleSheet(self._FLAME_COMBO_CSS)
+        self.sf_side_spin.setToolTip("Stars the copy on the side has now. 0 = a fresh one")
+        cl.addWidget(self.sf_side_lbl, 7, 0)
+        cl.addWidget(self.sf_side_spin, 7, 1)
+        self.sf_ladder_chk.toggled.connect(lambda v: self._sf_store(ladder=v))
+        self.sf_side_spin.valueChanged.connect(lambda v: self._sf_store(side=v))
+        self.sf_have_spin.valueChanged.connect(lambda v: self._sf_store(have=v if v >= 0 else None))
         self.sf_goal_spin.valueChanged.connect(lambda v: self._sf_store(goal=v))
         self.sf_star_spin.valueChanged.connect(lambda v: self._sf_store(stars=v))
         self.sf_level_spin.valueChanged.connect(lambda v: self._sf_store(level=v))
@@ -12993,6 +14179,15 @@ class BossTrackerApp(QMainWindow):
             b.clicked.connect(lambda _c, n=name: self._sf_set_strategy(n))
             row.addWidget(b)
             self.sf_strategy_btns[name] = b
+        row.addSpacing(16)
+        self.sf_plan_reset_btn, self.sf_plan_all_btn = QPushButton("Same as my other items"), QPushButton("Use for all items")
+        self.sf_plan_reset_btn.setToolTip("Forget this item's own plan and tap it like the general one")
+        self.sf_plan_all_btn.setToolTip("Tap all of this character's items like this one")
+        self.sf_plan_reset_btn.clicked.connect(lambda _c: (self._sf_plan_reset(self.sf_char_combo.currentData(), self._sf_slot), self._sf_refresh()))
+        self.sf_plan_all_btn.clicked.connect(lambda _c: self._sf_plan_for_all())
+        for b in (self.sf_plan_reset_btn, self.sf_plan_all_btn):
+            b.setStyleSheet(btn_css)
+            row.addWidget(b)
         row.addStretch()
         lay.addLayout(row)
         self.sf_strategy_lbl = small("", wrap=True)
@@ -13000,18 +14195,20 @@ class BossTrackerApp(QMainWindow):
         self.sf_star_box = QWidget()
         sg = QGridLayout(self.sf_star_box)
         sg.setContentsMargins(0, 0, 0, 0)
-        sg.setHorizontalSpacing(8)
-        self.sf_star_combos = {}
+        sg.setHorizontalSpacing(28)
+        self.sf_star_sliders = {}
         for c, star in enumerate(range(15, 22)):
             lbl = small(f"{star}★ → {star + 1}★")
             lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            combo = QComboBox()
-            combo.setStyleSheet(self._FLAME_COMBO_CSS)
-            combo.activated.connect(lambda _i: self._sf_own_changed())
+            now = small("")
+            now.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            slider = _StarSlider(now)
+            slider.valueChanged.connect(lambda _v: self._sf_own_changed())
             sg.addWidget(lbl, 0, c)
-            sg.addWidget(combo, 1, c)
+            sg.addWidget(slider, 1, c)
+            sg.addWidget(now, 2, c)
             sg.setColumnStretch(c, 1)
-            self.sf_star_combos[star] = combo
+            self.sf_star_sliders[star] = slider
         lay.addWidget(self.sf_star_box)
 
         h("4) Star Force Calculator")
@@ -13026,18 +14223,18 @@ class BossTrackerApp(QMainWindow):
         lay.addWidget(self.sf_result_lbl)
         self.sf_ways_lbl = small("Ways to get there, cheapest to safest · click one to tap it that way")
         lay.addWidget(self.sf_ways_lbl)
-        self.sf_ways_table = QTableWidget(0, 7)
-        self.sf_ways_table.setHorizontalHeaderLabels(["", "When to safeguard", "Avg mesos", "Median mesos", "Avg booms", "Median booms", "Avg with spares"])
+        self.sf_ways_table = QTableWidget(0, 8)
+        self.sf_ways_table.setHorizontalHeaderLabels(["", "When to safeguard", "Avg mesos", "Median mesos", "Avg booms", "Median booms", "Avg with spares", "Your chance"])
         hh = self.sf_ways_table.horizontalHeader()
         hh.setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
-        for c, w in ((0, 160), (2, 105), (3, 115), (4, 95), (5, 115), (6, 130)):
+        for c, w in ((0, 160), (2, 105), (3, 115), (4, 95), (5, 115), (6, 130), (7, 100)):
             hh.setSectionResizeMode(c, QHeaderView.ResizeMode.Fixed)
             self.sf_ways_table.setColumnWidth(c, w)
         self.sf_ways_table.cellClicked.connect(lambda r, _c: self._sf_way_clicked(r))
         lay.addWidget(self.sf_ways_table)
         self.sf_goals_lbl = small("Every goal with this way of tapping · click the stars you want")
         lay.addWidget(self.sf_goals_lbl)
-        heads = ["Goal", "Avg mesos", "Median mesos", "Avg booms", "Median booms", "Avg with spares"]
+        heads = ["Goal", "Avg mesos", "Median mesos", "Avg booms", "Median booms", "Avg with spares", "Your chance"]
         self.sf_table = QTableWidget(0, len(heads))
         self.sf_table.setHorizontalHeaderLabels(heads)
         self.sf_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
@@ -13046,6 +14243,7 @@ class BossTrackerApp(QMainWindow):
             t.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
             t.setSelectionMode(QTableWidget.SelectionMode.NoSelection)
             t.setStyleSheet(self.flame_table.styleSheet())
+            t.horizontalHeaderItem(t.columnCount() - 1).setToolTip("Chance to make it before your spares run out")
         self.sf_table.cellClicked.connect(lambda r, _c: self._sf_goal_clicked(r))
         lay.addWidget(self.sf_table)
         lay.addWidget(small("Exact averages from the public GMS rates (v.271: Star Catching's +5% is built in; v.269 Enhancement Modes). "
@@ -13102,21 +14300,32 @@ class BossTrackerApp(QMainWindow):
     def _sf_event(self):
         return SF_SHINING if self.sf_shining.isChecked() else ""
 
-    def _sf_strategy(self):
-        name = self._sf_opts().get("strategy")
+    def _sf_strategy(self, rec=None):
+        """How this item is tapped (default: the one that is open, or the general plan)."""
+        if rec is None and self._sf_slot is not None:
+            rec = self._sf_rec(self._sf_slot)
+        name = (rec or self._sf_opts()).get("strategy")
         return name if name in SF_STRATEGIES else "Balanced"
 
+    def _sf_plan_at(self):
+        """Where a change of the plan is kept: the open item's own record, else the general plan."""
+        cid = self.sf_char_combo.currentData()
+        if self._sf_testing or self._sf_slot is None or cid is None:
+            return self._sf_opts()
+        return self.char_star_setups.setdefault(cid, {}).setdefault(self._sf_slot, {})
+
     def _sf_set_strategy(self, name):
-        if name == "My own" and not self._sf_opts().get("own"):  # start from the plan on screen
-            self._sf_opts()["own"] = {str(st): c.currentData() for st, c in self.sf_star_combos.items()}
-        self._sf_opts()["strategy"] = name
+        at = self._sf_plan_at()
+        if name == "My own" and not at.get("own"):  # start from the plan on screen
+            at["own"] = {str(st): c.mode() for st, c in self.sf_star_sliders.items()}
+        at["strategy"] = name
         self.save_data()
         self._sf_refresh()
 
     def _sf_own_changed(self):
         if self._sf_loading:
             return
-        self._sf_opts()["own"] = {str(st): c.currentData() for st, c in self.sf_star_combos.items()}
+        self._sf_plan_at()["own"] = {str(st): c.mode() for st, c in self.sf_star_sliders.items()}
         self._sf_set_strategy("My own")
 
     def _sf_way_clicked(self, row):
@@ -13125,29 +14334,64 @@ class BossTrackerApp(QMainWindow):
             return
         name, modes = it.data(Qt.ItemDataRole.UserRole)
         if name == "My own":
-            self._sf_opts()["own"] = {**{str(st): c.currentData() for st, c in self.sf_star_combos.items()}, **modes}
+            self._sf_plan_at()["own"] = {**{str(st): c.mode() for st, c in self.sf_star_sliders.items()}, **modes}
         self._sf_set_strategy(name)
+
+    def _sf_plan_reset(self, cid, slot):
+        """Tap this item like the general plan again."""
+        rec = self.char_star_setups.get(cid, {}).get(slot, {})
+        rec.pop("strategy", None)
+        rec.pop("own", None)
+        self.save_data()
+
+    def _sf_plan_for_all(self):
+        """Make the open item's plan the general one, for all of this character's items."""
+        rec, cid = self._sf_rec(self._sf_slot), self.sf_char_combo.currentData()
+        self.sf_options["strategy"] = self._sf_strategy(rec)
+        if rec["own"]:
+            self.sf_options["own"] = dict(rec["own"])
+        for slot in self.char_star_setups.get(cid, {}):
+            self._sf_plan_reset(cid, slot)
+        self._sf_refresh()
+
+    def _sf_spares(self, cid, slot):
+        """(how many booms the character can pay for on this slot, what they come from), or None when that isn't known."""
+        rec = self._sf_opts().get("item", {}) if slot == SF_TEST else self.char_star_setups.get(cid, {}).get(slot, {})
+        if rec.get("have") is not None:
+            return rec["have"], "typed in"
+        item = next((name for name, at in self._inv_worn(cid).items() if at == slot), None) if slot != SF_TEST and cid in self.char_inventory else None
+        if item is None or not (item in inv.GEAR or item == "Eternal Shoulder" or _flame_item_level(slot, item)):
+            return None  # not scanned, or not an item the inventory scan knows
+        rec = self.char_inventory[cid]
+        have, copies = rec.get("have", {}), rec.get("gear", {}).get(item, {}).get("copies", 0)
+        (cores, bought), points = inv.extra_spares(item, have), inv.restores(item, have)
+        parts = [f"{n} {text}" for n, text in ((copies, "cop" + ("y" if copies == 1 else "ies")), (cores, "from Star Cores"), (bought, "from crystals or pieces"),
+                                               (points, "from restoration points")) if n]
+        return copies + cores + bought + points, ", ".join(parts)
 
     def _sf_rec(self, slot):
         """Stars, level, spare cost and goal of a slot: typed in here, else from the scan."""
         if slot == SF_TEST:
-            rec = {"stars": 15, "level": 200, "spare": 0, "goal": 22, **self._sf_opts().get("item", {}), "item": ""}
+            rec = {"stars": 15, "level": 200, "spare": 0, "goal": 22, "strategy": self._sf_opts().get("strategy"), "own": self._sf_opts().get("own", {}),
+                   **self._sf_opts().get("item", {}), "item": ""}
             rec["max"] = _sf_max_stars(rec["level"])
             if not rec["stars"] < rec["goal"] <= rec["max"]:
                 rec["goal"] = 0
-            return rec
+            return _sf_ladder(rec)
         cid = self.sf_char_combo.currentData()
         gear = self.char_gear.get(cid, {}).get(slot, {})
         item = self._flame_setup(cid)["slots"].get(slot, {}).get("item", "")
         level = gear.get("level") or _flame_item_level(slot, item) or 160
+        typed = self.char_star_setups.get(cid, {}).get(slot, {})
         rec = {"stars": gear.get("stars") or 0, "level": level, "spare": 0, "goal": 0,
-               **self.char_star_setups.get(cid, {}).get(slot, {})}
+               "strategy": self.sf_options.get("strategy"), "own": self.sf_options.get("own", {}), **typed}
+        rec["own_plan"] = "strategy" in typed
         rec["level"] = gear.get("level") or rec["level"]  # the scanned level is certain, a typed one can be a slip
         rec["max"] = _sf_max_stars(rec["level"])
         rec["item"] = item or gear.get("name", "")
         if not rec["stars"] < rec["goal"] <= rec["max"]:
             rec["goal"] = 0
-        return rec
+        return _sf_ladder(rec)
 
     def _sf_store(self, **changes):
         cid = self.sf_char_combo.currentData()
@@ -13175,40 +14419,34 @@ class BossTrackerApp(QMainWindow):
             self._sf_store(goal=0 if goal == self._sf_rec(self._sf_slot)["goal"] else goal)
 
     def _sf_args(self, rec, goal, event=None):
-        return (rec["stars"], goal, rec["level"], self._sf_event() if event is None else event,
+        return (rec["from"], goal, rec["level"], self._sf_event() if event is None else event,
                 SF_MVP[self.sf_mvp_combo.currentText()])
 
     def _sf_result(self, rec, goal, event=None):
         """Exact result for the chosen strategy."""
-        args, strategy = self._sf_args(rec, goal, event), self._sf_strategy()
+        args, strategy = self._sf_args(rec, goal, event), self._sf_strategy(rec)
         if strategy == "Balanced":
             return _sf_balanced(_sf_ways(*args), rec["spare"])
         if strategy == "My own":
-            return _sf_solve(*args, tuple((int(st), m) for st, m in sorted(self._sf_opts().get("own", {}).items())))
+            return _sf_solve(*args, tuple((int(st), m) for st, m in sorted(rec["own"].items())))
         return _sf_solve(*args, "auto" if strategy == "Cheapest" else 4)
 
-    def _sf_show_stars(self, modes, level=None):
-        """Per-star pickers: the plan in use, with each mode's boom chance and its price per tap on this item."""
+    def _sf_show_stars(self, modes, level=None, own=None):
+        """Per-star sliders: the plan in use, with each mode's boom chance and its price per tap on this item."""
         event, mvp = self._sf_event(), SF_MVP[self.sf_mvp_combo.currentText()]
-        own = self._sf_opts().get("own", {}) if self._sf_strategy() == "My own" else {}
-        self._sf_loading = True
-        for star, combo in self.sf_star_combos.items():
+        own = (self._sf_opts().get("own", {}) if own is None else own) if self._sf_strategy() == "My own" else {}
+        for star, slider in self.sf_star_sliders.items():
             opts = _sf_options(star, level or 200, event, mvp)
-            combo.clear()
-            for m in sorted(opts, key=lambda m: opts[m][0]):
-                cost, _ok, boom = opts[m]
-                combo.addItem(f"{'SG' if m == 'S' else f'M{m}'} · {boom * 100:.3g}% boom" + (f" · {_cube_mesos(cost)}" if level else ""), m)
-                combo.setItemData(combo.count() - 1, f"{_sf_mode_name(m)}: {cost / opts[1][0]:.3g}× the price of Mode 1", Qt.ItemDataRole.ToolTipRole)
             # stars this item never taps (or no item picked): Least booms still shows its no-boom pick
             rest = min(opts, key=lambda m: opts[m][2]) if self._sf_strategy() == "Least booms" else 1
-            want = modes.get(star, own.get(str(star), rest))
-            combo.setCurrentIndex(max(combo.findData(want), 0))
-            combo.setEnabled(len(opts) > 1)
-        self._sf_loading = False
+            slider.set_modes([
+                (m, f"{'SG' if m == 'S' else f'M{m}'} · {boom * 100:.3g}% boom" + (f" · {_cube_mesos(cost)}" if level else ""),
+                 f"{_sf_mode_name(m)}: {cost / opts[1][0]:.3g}× the price of Mode 1")
+                for m, (cost, _ok, boom) in sorted(opts.items(), key=lambda x: x[1][0])], modes.get(star, own.get(str(star), rest)))
 
     def _sf_fill_equip(self, cid):
         """Fill the equip window; gives (slot -> picture path, the "What to star next" tiles)."""
-        st, k, strategy = self._flame_setup(cid), self._sf_k, self._sf_strategy()
+        st, k = self._flame_setup(cid), self._sf_k
         job = "" if st.get("no_class") else st["job"]
         self.sf_portrait_name.setText(self.sf_char_combo.currentText())
         self.sf_portrait_job.setText(job or "class not set")
@@ -13230,7 +14468,7 @@ class BossTrackerApp(QMainWindow):
             rec, path = self._sf_rec(slot), picture(slot)
             b.setIcon(self._gear_star_icon(path, int(50 * k), rec["stars"]) if path else QIcon())
             b.setText("" if path else _FLAME_SLOT_SHORT.get(slot, slot.upper()))
-            b.setToolTip(f"{slot}: {rec['item'] or 'item'} · {rec['stars']}★" + (f" → {rec['goal']}★" if rec["goal"] else ""))
+            b.setToolTip(f"{slot}: {rec['item'] or 'item'} · {rec['stars']}★" + (f" → {rec['goal']}★" if rec["goal"] else "") + " · laddered" * rec["ladder"])
             b.setStyleSheet(self._FLAME_SLOT_CSS.format(
                 b="2px solid #e67e22" if slot == self._sf_slot else "1px solid #b0793f" if rec["goal"] else "1px solid #3a3a3a"))
             if locked.get(slot):
@@ -13241,8 +14479,9 @@ class BossTrackerApp(QMainWindow):
             if self._sf_slot is None and known and goal <= rec["max"]:
                 r = self._sf_result(rec, goal)
                 total = r["mesos"] + r["booms"] * rec["spare"]
-                tiles.append((total, slot, path, f"{slot} · {rec['stars']}★ → {goal}★\n{r['booms']:.2f} booms on average",
-                              f"→{goal}★ {_cube_mesos(total)}"))
+                tiles.append((total, slot, path, f"{slot} · {rec['stars']}★ → {goal}★\n{r['booms']:.2f} booms on average"
+                              + (f"\nLaddered: you tap a copy from {rec['from']}★" if rec["ladder"] else ""),
+                              f"→{goal}★ {_cube_mesos(total)}{' 🪜' if rec['ladder'] else ''}"))
         return picture, tiles
 
     def _sf_refresh(self):
@@ -13261,18 +14500,30 @@ class BossTrackerApp(QMainWindow):
             w.setVisible(testing)
         for w in (self._sf_side, self.sf_table):
             w.setVisible(testing or cid is not None)
-        for w in (self.sf_ways_lbl, self.sf_ways_table, self.sf_goals_lbl, self.sf_star_box):
-            w.setVisible(False)
         strategy = self._sf_strategy()
+
+        def only(*shown):
+            """Hide the parts below that aren't used now. Never hide and show again what stays: the slider you just clicked
+            would lose the focus to the next widget, and the page scrolls to that one."""
+            for w in (self.sf_star_box, self.sf_ways_lbl, self.sf_ways_table, self.sf_goals_lbl):
+                w.setVisible(w in shown)
         for name, b in self.sf_strategy_btns.items():
             b.setChecked(name == strategy)
         event = self._sf_event()
-        self.sf_strategy_lbl.setText(SF_STRATEGIES[strategy] + (
+        one = not testing and cid is not None and self._sf_slot is not None
+        own_plan = one and self._sf_rec(self._sf_slot)["own_plan"]
+        self.sf_plan_reset_btn.setVisible(own_plan)
+        self.sf_plan_all_btn.setVisible(own_plan)
+        self.sf_strategy_lbl.setText((
+            "" if testing else f"Only for your {self._sf_slot}. " if own_plan else
+            "Your general plan. A change here is only for this item. " if one else
+            "Your general plan, for every item without its own. Click an item to give it its own plan. ") + SF_STRATEGIES[strategy] + (
             " During Shining Star Force, Safeguard costs about 3.9× a normal tap instead of 3×: the extra part isn't discounted."
             if "cost" in event else ""))
         self.sf_result_lbl.setVisible(False)
         if cid is None and not testing:
             self.sf_calc_title.setText("Add a character on the main page first.")
+            only()
             return
         k = self._sf_k
         picture, tiles = (None, []) if testing else self._sf_fill_equip(cid)
@@ -13288,7 +14539,9 @@ class BossTrackerApp(QMainWindow):
             self.sf_calc_title.setText("Click an item in the equip window to see what each star costs and how to tap it.")
             if strategy in ("My own", "Least booms"):
                 self._sf_show_stars({})
-                self.sf_star_box.setVisible(True)
+                only(self.sf_star_box)
+            else:
+                only()
             self._fill_tiles(self.sf_overview_grid, [t[1:] for t in sorted(tiles, key=lambda t: t[0])], k,
                              self._sf_select, self._sf_clear, "No stars yet — run the Character Scan, or click an item and type them in.")
             return
@@ -13305,38 +14558,54 @@ class BossTrackerApp(QMainWindow):
         self.sf_level_spin.setToolTip("Read by the Character Scan" if read else "")
         self.sf_goal_spin.setValue(rec["goal"] or min(rec["stars"] + 1, rec["max"]))
         self.sf_spare_spin.setValue(rec["spare"] / 1e6)
+        have = self._sf_spares(None if testing else cid, slot)
+        self.sf_have_spin.setSpecialValueText("not set")
+        self.sf_have_spin.setValue(-1 if have is None else have[0])
+        self.sf_ladder_chk.setChecked(rec["ladder"])
+        self.sf_side_spin.setMaximum(rec["stars"])
+        self.sf_side_spin.setValue(rec["side"])
+        for x in (self.sf_side_lbl, self.sf_side_spin):
+            x.setVisible(rec["ladder"])
+        self.sf_have_spin.setToolTip("Type how many copies you have, with the one you tap on" if rec["ladder"] and testing else
+                                     "Type how many booms you can afford" if testing else
+                                     "From your inventory scan. Type a number to use that instead; go below 0 to go back to the scan.")
         self._sf_loading = False
         goals = list(range(rec["stars"] + 1, rec["max"] + 1))
         self.sf_calc_title.setText(f"{slot}{'' if testing else ': ' + (rec['item'] or 'item')} (Lv. {rec['level']}) · {rec['stars']}★ · " + (
-            f"goal {rec['goal'] or goals[0]}★" if goals else f"already at the maximum ({rec['max']}★)"))
+            f"goal {rec['goal'] or goals[0]}★{', laddered' if rec['ladder'] else ''}" if goals else f"already at the maximum ({rec['max']}★)"))
         t = self.sf_table
         t.setColumnHidden(5, not rec["spare"])
+        t.setColumnHidden(6, have is None)
         t.setRowCount(len(goals))
         price = None
         if goals and strategy == "Balanced":  # value a boom the same on every row, or a higher goal could look cheaper
             price = rec["spare"] or _sf_balanced(_sf_ways(*self._sf_args(rec, rec["goal"] or goals[0])))["price"]
         for r, goal in enumerate(goals):
             res = self._sf_result(rec, goal) if price is None else _sf_solve(*self._sf_args(rec, goal), "auto", price)
-            (half,), (half_booms,) = _sf_luck(rec["stars"], res["steps"], 0, (0.5,))
-            cells = (f"{goal}★", _cube_mesos(res["mesos"]), _cube_mesos(half), f"{res['booms']:,.2f}", f"{half_booms:,.0f}", _cube_mesos(res["mesos"] + res["booms"] * rec["spare"]))
+            (half, *_x), (half_booms, *need) = _sf_luck(rec["from"], res["steps"], 0, (0.5, *_SF_PERCENT))
+            chance = _sf_chance(need, have[0] - rec["ladder"]) if have else 0
+            cells = (f"{goal}★", _cube_mesos(res["mesos"]), _cube_mesos(half), f"{res['booms']:,.2f}", f"{half_booms:,.0f}", _cube_mesos(res["mesos"] + res["booms"] * rec["spare"]), _sf_chance_text(chance))
             for c, text in enumerate(cells):
                 cell = QTableWidgetItem(text)
                 cell.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
                 if c == 0:
                     cell.setData(Qt.ItemDataRole.UserRole, goal)
+                if c == 6:
+                    cell.setForeground(QColor(_sf_risk(chance)[0]))
                 if goal == (rec["goal"] or goals[0]):
                     cell.setBackground(QColor("#e67e22"))
                     cell.setForeground(QColor("white"))
                 t.setItem(r, c, cell)
         t.setFixedHeight(t.horizontalHeader().sizeHint().height() + sum(t.rowHeight(r) for r in range(t.rowCount())) + 4)
         if not goals:
+            only()
             return
         self.sf_goals_lbl.setVisible(True)
         goal = rec["goal"] or goals[0]
         res = self._sf_result(rec, goal)
-        own = self._sf_opts().get("own", {}) if strategy == "My own" else None
+        own = rec["own"] if strategy == "My own" else None
         plan = _sf_full_modes(res["modes"], goal, own)
-        self._sf_show_stars(plan, rec["level"])
+        self._sf_show_stars(plan, rec["level"], rec["own"])
         self.sf_star_box.setVisible(goal > 15)
 
         # the trade-off: a handful of ways from cheapest to safest, always with the balanced one
@@ -13351,14 +14620,16 @@ class BossTrackerApp(QMainWindow):
         w.setVisible(n > 1)
         self.sf_ways_lbl.setVisible(n > 1)
         w.setColumnHidden(6, not rec["spare"])
+        w.setColumnHidden(7, have is None)
         w.setRowCount(len(rows))
         for r, (name, way) in enumerate(rows):
             label = " · ".join(x for x in (name, "Balanced" if way is bal else "") if x)
             use = "Balanced" if way is bal else name or "My own"
             full = plan if way["modes"] == res["modes"] else _sf_full_modes(way["modes"], goal)
-            (half,), (half_booms,) = _sf_luck(rec["stars"], way["steps"], 0, (0.5,))
+            (half, *_x), (half_booms, *need) = _sf_luck(rec["from"], way["steps"], 0, (0.5, *_SF_PERCENT))
+            chance = _sf_chance(need, have[0] - rec["ladder"]) if have else 0
             cells = (label, _sf_plan_text(full, goal), _cube_mesos(way["mesos"]), _cube_mesos(half), f"{way['booms']:,.2f}", f"{half_booms:,.0f}",
-                     _cube_mesos(way["mesos"] + way["booms"] * rec["spare"]))
+                     _cube_mesos(way["mesos"] + way["booms"] * rec["spare"]), _sf_chance_text(chance))
             for c, text in enumerate(cells):
                 cell = QTableWidgetItem(text)
                 cell.setToolTip(text)
@@ -13369,18 +14640,41 @@ class BossTrackerApp(QMainWindow):
                 if way["modes"] == res["modes"]:
                     cell.setBackground(QColor("#e67e22"))
                     cell.setForeground(QColor("white"))
+                elif c == 7:
+                    cell.setForeground(QColor(_sf_risk(chance)[0]))
                 elif way is bal:
                     cell.setForeground(QColor("#2ecc71"))
                 w.setItem(r, c, cell)
         w.setFixedHeight(w.horizontalHeader().sizeHint().height() + sum(w.rowHeight(r) for r in range(w.rowCount())) + 4)
 
         total = lambda r: r["mesos"] + r["booms"] * rec["spare"]
-        mesos, booms = _sf_luck(rec["stars"], res["steps"], rec["spare"])
+        mesos, booms = _sf_luck(rec["from"], res["steps"], rec["spare"], (0.25, 0.5, 0.75, 0.95, 0.99, *_SF_PERCENT))
+        need = booms[5:]
         spares = " with spares" if rec["spare"] else ""
-        parts = [f"<b>{rec['stars']}★ → {goal}★, {strategy.lower()}</b>",
+        parts = [f"<b>{rec['from']}★ → {goal}★{' on a copy' if rec['ladder'] else ''}, {strategy.lower()}</b>",
                  f"<b>Average:</b> <b><span style='color:#f0c040'>{_cube_mesos(total(res))}</span></b> mesos{spares} · {res['booms']:,.2f} booms",
                  f"<b>Median:</b> <b><span style='color:#f0c040'>{_cube_mesos(mesos[1])}</span></b> mesos{spares} · {booms[1]:,.0f} boom{'s' * (booms[1] != 1)}"
                  " (half of players need less, half need more)"]
+        if have and res["booms"] > 0.005:
+            chance = _sf_chance(need, have[0] - rec["ladder"])
+            color, word = _sf_risk(chance)
+            parts.insert(1, f"<b>Your spares:</b> <b style='color:{color}'>{have[0]}, so {_sf_chance_text(chance)} to make it: {word}.</b> The average is {res['booms']:,.1f} booms, "
+                            f"and {need[79] + rec['ladder']:,.0f} spares give an 80% chance{' (1 of them is the copy you tap on)' if rec['ladder'] else ''}." + (f"<br><span style='color:#888888'>You have {have[1]}.</span>" if have[1] not in ("", "typed in") else ""))
+            best = _sf_chance(_sf_luck(rec["from"], ways[-1]["steps"], 0, _SF_PERCENT)[1], have[0] - rec["ladder"])
+            if best >= chance + 5:
+                parts.insert(2, f"<b>Safer with {have[0]} spare{'s' * (have[0] != 1)}:</b> tap it with Least booms for {_sf_chance_text(best)}. "
+                                f"It costs {_cube_mesos(max(ways[-1]['mesos'] - res['mesos'], 0))} more on average.")
+        elif not testing and have is None and res["booms"] > 0.005:
+            parts.append("<span style='color:#888888'>" + ("The inventory scan doesn't know this item. Type" if cid in self.char_inventory else
+                                                           "Scan your spares (Character Scan > Spares), or type") + " how many you have to see your chance.</span>")
+        if rec["ladder"]:
+            own_item = {**rec, "from": rec["stars"]}
+            direct = self._sf_result(own_item, goal)
+            more = total(res) - total(direct)
+            no_copy = "" if have is None or have[0] > 0 else " <b style='color:#e74c3c'>You have no copy to tap on yet.</b>"
+            parts.append(f"<b>Ladder:</b> your {rec['stars']}★ item is never tapped, so it can't boom.{no_copy} Tapping it directly would cost "
+                         f"{_cube_mesos(total(direct))}{spares} on average ({_cube_mesos(abs(more))} {'less' if more > 0 else 'more'}), with a "
+                         f"{(1 - direct['safe']) * 100:.0f}% chance that it booms at least once.")
         if res["modes"]:
             parts.append(f"<b>Tap it like this:</b> <span style='color:#7fd4ff'>{_sf_plan_text(plan, goal)}</span>")
         parts.append("<b>Luck:</b> " + " · ".join(
@@ -13484,10 +14778,10 @@ class BossTrackerApp(QMainWindow):
         left.addLayout(top)
         self.up_head = h("")
         t = self.up_table = QTableWidget(0, 10)
-        t.setHorizontalHeaderLabels(["", "Item", "Upgrade", "Avg amount", "Avg mesos", "Median mesos", "Damage", "Mesos for 1%", "Mesos so far", "Damage so far"])
+        t.setHorizontalHeaderLabels(["", "Item", "Upgrade", "Avg amount", "Avg mesos", "Median mesos", "Final damage", "Mesos for 1%", "Mesos so far", "FD so far"])
         hh = t.horizontalHeader()
         hh.setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
-        for c, w in ((0, 48), (3, 115), (4, 85), (5, 105), (6, 75), (7, 100), (8, 100), (9, 110)):
+        for c, w in ((0, 48), (3, 115), (4, 82), (5, 100), (6, 96), (7, 95), (8, 94), (9, 76)):
             hh.setSectionResizeMode(c, QHeaderView.ResizeMode.Fixed)
             t.setColumnWidth(c, w)
         t.verticalHeader().setVisible(False)
@@ -13504,7 +14798,18 @@ class BossTrackerApp(QMainWindow):
         side.setStyleSheet("QFrame#flameSide { background-color: #1a1c20; border: 1px solid #3a3f47; border-radius: 10px; }"
                            " QLabel { background: transparent; border: none; }")
         side.setFixedWidth(350)
-        body.addWidget(side, alignment=Qt.AlignmentFlag.AlignTop)
+        holder = QWidget()  # the panel scrolls when the window is too low for it, so no text gets squeezed away
+        hold = QVBoxLayout(holder)
+        hold.setContentsMargins(0, 0, 0, 0)
+        hold.addWidget(side)
+        hold.addStretch()
+        self.up_scroll = QScrollArea()
+        self.up_scroll.setWidgetResizable(True)
+        self.up_scroll.setWidget(holder)
+        self.up_scroll.setFixedWidth(370)
+        self.up_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.up_scroll.setStyleSheet("QScrollArea { border: none; }")
+        body.addWidget(self.up_scroll)
         sl = QVBoxLayout(side)
         sl.setContentsMargins(14, 12, 14, 14)
         sl.setSpacing(10)
@@ -13535,6 +14840,30 @@ class BossTrackerApp(QMainWindow):
         self.up_spare.valueChanged.connect(lambda v: None if self._up_loading else self._up_spare_changed(v))
         sp.addWidget(self.up_spare, 1)
         sl.addWidget(self.up_spare_box)
+        self.up_plan_box = QWidget()
+        self.up_plan_box.setStyleSheet("background: transparent;")
+        pb = QGridLayout(self.up_plan_box)
+        pb.setContentsMargins(0, 0, 0, 0)
+        pb.addWidget(small("How you tap it"), 0, 0)
+        self.up_plan = QComboBox()
+        self.up_plan.setStyleSheet(self._FLAME_COMBO_CSS)
+        self.up_plan.addItem("", "")
+        for name, tip in SF_STRATEGIES.items():
+            self.up_plan.addItem(name + "…" * (name == "My own"), name)
+            self.up_plan.setItemData(self.up_plan.count() - 1, tip if name != "My own" else "Pick the mode of every star yourself. Opens the Star Force tab.", Qt.ItemDataRole.ToolTipRole)
+        self.up_plan.activated.connect(lambda _i: self._up_plan_changed(self.up_plan.currentData()))
+        pb.addWidget(self.up_plan, 0, 1)
+        pb.setColumnStretch(1, 1)
+        self.up_ladder = QCheckBox("Ladder: tap a copy, keep this one")
+        self.up_ladder.setStyleSheet(self.sf_ladder_chk.styleSheet())
+        self.up_ladder.setToolTip(self.sf_ladder_chk.toolTip())
+        self.up_ladder.toggled.connect(lambda v: None if self._up_loading else self._up_store(ladder=v))
+        pb.addWidget(self.up_ladder, 1, 0, 1, 2)
+        self.up_tap = QLabel()
+        self.up_tap.setWordWrap(True)
+        self.up_tap.setStyleSheet("background-color: #262a30; border: 1px solid #3a3f47; border-radius: 6px; padding: 6px; font-size: 12px;")
+        pb.addWidget(self.up_tap, 2, 0, 1, 2)
+        sl.addWidget(self.up_plan_box)
         side.setCursor(Qt.CursorShape.PointingHandCursor)
         side.setToolTip("Click for more details")
         side.mousePressEvent = lambda _e: self._up_details()
@@ -13611,7 +14940,8 @@ class BossTrackerApp(QMainWindow):
         def add(kind, slot, item, now, to, mesos, gain, luck, facts, amount, more):
             if gain > 1e-6 and mesos > 0:
                 known = st["slots"].get(slot, {}).get("item", "")
-                item = gear.get(slot, {}).get("name") or known or item or slot
+                # a medal is only listed for its flame: then it's the one from the Flame Calculator, whatever medal was scanned
+                item = (slot != "Medal" and gear.get(slot, {}).get("name")) or known or item or slot
                 rows.append({"kind": kind, "slot": slot, "item": item, "now": now, "to": to, "mesos": mesos, "gain": gain,
                              "per": mesos / gain, "key": f"{kind}|{slot}|{item}|{now}", "item_key": f"item|{slot}|{item}",
                              "luck": luck, "facts": facts, "amount": amount, "more": more,
@@ -13639,32 +14969,37 @@ class BossTrackerApp(QMainWindow):
                 goal, mesos, got, r = best
 
                 def luck(shares, rec=rec, r=r):
-                    cost, booms = _sf_luck(rec["stars"], r["steps"], rec["spare"], shares)
+                    cost, booms = _sf_luck(rec["from"], r["steps"], rec["spare"], shares)
                     return [(m, f"{b:,.0f} boom{'s' * (b != 1)}") for m, b in zip(cost, booms)]
 
                 def more(rec=rec, gains=gains, goal=goal):
                     lines = []
                     for g in range(rec["stars"] + 1, min(rec["max"], rec["stars"] + 5) + 1):
                         x = self._sf_result(rec, g)
-                        (half,), (half_booms,) = _sf_luck(rec["stars"], x["steps"], rec["spare"], (0.5,))
+                        (half,), (half_booms,) = _sf_luck(rec["from"], x["steps"], rec["spare"], (0.5,))
                         total = x["mesos"] + x["booms"] * rec["spare"]
                         got = gains.get(g)
                         lines.append((f"<b>{g}★</b>" + (" <span style='color:#888888'>(in the list)</span>" if g == goal else ""), _cube_mesos(total), _cube_mesos(half), f"{x['booms']:,.1f}", f"{half_booms:,.0f}",
                                       damage(got) if got else "unknown", _cube_mesos(total / got) if got else ""))
-                    return (head(f"Every goal from {rec['stars']}★") + table(("Goal", "Avg mesos", "Median mesos", "Avg booms", "Median booms", "Damage", "Mesos for 1%"), lines)
+                    return (head(f"Every goal from {rec['stars']}★" + (f", tapping a copy from {rec['from']}★" if rec["ladder"] else "")) + table(("Goal", "Avg mesos", "Median mesos", "Avg booms", "Median booms", "Final damage", "Mesos for 1%"), lines)
                             + "<p style='color:#aaaaaa'>" + (f"Each boom counts as one spare of {_cube_mesos(rec['spare'])}." if rec["spare"] else
                                                              "No spare price yet, so the booms are not in the mesos.")
-                            + " Uses your way of tapping, event and MVP from the Star Force tab.</p>")
-                facts = [("Booms, average", f"{r['booms']:,.1f}")]
-                add("star", slot, rec["item"], f"★ {rec['stars']}", f"★ {goal}", mesos, got, luck, facts, f"{r['booms']:,.1f} booms", more)
-                rows[-1].update(goal=goal, spare=rec["spare"], plan=_sf_plan_text(r["modes"], goal))
+                            + " Uses this item's way of tapping, and the event and MVP from the Star Force tab.</p>")
+                facts, have, chance = [], self._sf_spares(cid, slot), None
+                if have:
+                    chance = _sf_chance(_sf_luck(rec["from"], r["steps"], 0, _SF_PERCENT)[1], have[0] - rec["ladder"])
+                    facts.append(("Your spares", f"{have[0]}, {_sf_chance_text(chance)} to make it: {_sf_risk(chance)[1]}"))
+                add("star", slot, rec["item"], f"★ {rec['stars']}", f"★ {goal}", mesos, got, luck, facts,
+                    f"{r['booms']:,.1f} booms" + (f", have {have[0]}" if have else "") + " · ladder" * rec["ladder"], more)
+                rows[-1].update(goal=goal, chance=chance, spare=rec["spare"], plan=_sf_plan_text(r["modes"], goal),
+                                strategy=self._sf_strategy(rec) if rec["own_plan"] else "", ladder=rec["ladder"], **{"from": rec["from"]})
 
         weights = _flame_weights(job, *st["weights"])
         for slot in FLAME_SLOTS if "flame" in kinds else ():
             c = st["slots"].get(slot, {})
             item = c.get("item", "")
             weapon = slot == "Weapon"
-            if not item or slot == "Medal" or not (c.get("flame") or slot in gear) or (weapon and not c.get("base_att")):
+            if not item or not (c.get("flame") or slot in gear) or (weapon and not c.get("base_att")):
                 continue
             level, base = _flame_item_level(slot, item), c.get("base_att", 0) if weapon else 0
             score = _flame_score(c.get("flame", {}), level, weights, base, weapon)
@@ -13689,9 +15024,9 @@ class BossTrackerApp(QMainWindow):
                             goals.append((f"<b>{score + plus:,.0f} or more</b>", _cube_pct(chance), f"{1 / chance:,.0f}", _cube_mesos(price / chance),
                                           _cube_mesos(_tries_needed((chance,)) * price), "at least " + damage(plus * unit)))
                     return (head(f"The three flames against your score of {score:.0f}")
-                            + table(("Flame and its tier odds", "Chance to beat it", "Avg flames", "Median flames", "New score", "Damage", "Avg / median mesos"), lines)
+                            + table(("Flame and its tier odds", "Chance to beat it", "Avg flames", "Median flames", "New score", "Final damage", "Avg / median mesos"), lines)
                             + head("How far to go with Black Flames")
-                            + table(("Score", "Chance per flame", "Avg flames", "Avg mesos", "Median mesos", "Damage"), goals))
+                            + table(("Score", "Chance per flame", "Avg flames", "Avg mesos", "Median mesos", "Final damage"), goals))
                 add("flame", slot, item, f"Score {score:.0f}", f"{score + more / p:,.0f}", price / p, more / p * unit,
                     lambda shares, p=p, price=price: [(n * price, f"{n:,} flames") for n in (_tries_needed((p,), q) for q in shares)],
                     [("Chance", f"1 in {1 / p:,.0f}"), ("New score, average", f"{score + more / p:,.0f}")], f"{1 / p:,.0f} flames", more_flame)
@@ -13730,9 +15065,9 @@ class BossTrackerApp(QMainWindow):
                     rows_ = [(f"<b>{_pot_text(lines)}</b>", f"{x / p:.0%}" if x / p >= 0.005 else "under 1%", f"1 in {1 / x:,.0f}", f"{first + 1 / x:,.0f}", _cube_mesos((first + 1 / x) * each), damage(gain))
                              for x, gain, lines in rolls[:8]]
                     return (head("Both cubes, any upgrade" + (f" ({pot} to {want} first)" if want != pot else ""))
-                            + table(("Cube", "Chance per cube", "Avg cubes", "Median cubes", "Avg mesos", "Median mesos", "Damage"), each_cube)
+                            + table(("Cube", "Chance per cube", "Avg cubes", "Median cubes", "Avg mesos", "Median mesos", "Final damage"), each_cube)
                             + head(f"What the upgrade will most likely be ({cube})")
-                            + table(("Lines", "Share of upgrades", "Chance per cube", "Avg cubes for it", "Avg mesos for it", "Damage"), rows_)
+                            + table(("Lines", "Share of upgrades", "Chance per cube", "Avg cubes for it", "Avg mesos for it", "Final damage"), rows_)
                             + "<p style='color:#aaaaaa'>You stop at the first roll that is better. \"Share of upgrades\" is how often that is these exact lines.</p>")
                 have = now + [("junk", 0)] * (len(g["lines"]) - len(now))
                 add("cube", slot, g.get("name"), _pot_text(have), _pot_text(lines) + ("" if want == g["pot"] else f" ({want})"), mesos, got,
@@ -13780,17 +15115,21 @@ class BossTrackerApp(QMainWindow):
         rows = [r for r in rows if opt["kind"] in ("all", r["kind"])]
         rows.sort(key=lambda r: (r["skipped"], self._UP_SORTS[opt["sort"]](r)))
         self._up_data, todo = rows, [r for r in rows if not r["skipped"]]
-        notes = ["Average price of every upgrade and how much more boss damage it gives. Click one to see its details."]
+        notes = ["Average price of every upgrade and how much final damage it gives on bosses. Click one to see its details."]
         if any(r["kind"] == "star" and not r["spare"] for r in todo):
             notes.append("<span style='color:#e67e22'>Stars without a spare price don't count booms, so they look cheaper than they are. "
                          "Click a star row and type the price.</span>")
+        if any(r.get("chance") is not None for r in todo):
+            notes.append("The % under a star upgrade is your chance to make it before your spares run out. Red = a big gamble.")
         if self._class_buffs(cid) is None:
-            notes.append(f"<span style='color:#e67e22'>What {st['job']}'s own skills add isn't known yet, so the damage numbers are less exact.</span>")
+            notes.append(f"<span style='color:#e67e22'>What {st['job']}'s own skills add isn't known yet, so the final damage numbers are less exact.</span>")
         self.up_note.setText("<br>".join(notes))
         self._up_body.setVisible(True)
         self.up_first.setText({"Best value": "Do these first", "Biggest gain": "Biggest gains"}.get(opt["sort"], "Cheapest ones"))
+        what = {k: f"<span style='color:{color}'>{glyph} {name}</span>" for k, (glyph, color, name) in self._UP_KINDS.items()}
         self._fill_tiles(self.up_tiles, [
-            (r["key"], r["path"], f"{r['item']}\n{r['now']} → {r['to']}\nAverage {_cube_mesos(r['mesos'])}, {r['amount']}\nMedian {_cube_mesos(r['median'])}", f"{_cube_mesos(r['mesos'])}\n+{r['gain']:.2f}%") for r in todo[:6]],
+            (r["key"], r["path"], f"{r['item']}: {self._UP_KINDS[r['kind']][2]}\n{r['now']} → {r['to']}\nAverage {_cube_mesos(r['mesos'])}, {r['amount']}\nMedian {_cube_mesos(r['median'])}", f"{what[r['kind']]}<br>{_cube_mesos(r['mesos'])}<br>+{r['gain']:.2f}%" + (
+                f"<br><span style='color:{_sf_risk(r['chance'])[0]}'>{_sf_chance_text(r['chance'])}</span>" if r.get("chance") is not None else "")) for r in todo[:6]],
             1.0, self._up_select, lambda _k: None, "Nothing to upgrade here.")
         self.up_head.setText(f"All upgrades ({len(todo)})" + (f", {len(rows) - len(todo)} skipped at the bottom" if len(todo) < len(rows) else ""))
         t, mesos, gain = self.up_table, 0.0, 0.0
@@ -13804,7 +15143,7 @@ class BossTrackerApp(QMainWindow):
             price = "#2ecc71" if r["per"] < top * 2 else "#f0c040" if r["per"] < top * 5 else "#e0e0e0" if r["per"] < top * 15 else "#8a909a"
             total = ("", "") if r["skipped"] else (_cube_mesos(mesos), f"+{gain:.2f}%")
             for c, (text, fg) in enumerate((("", None), (r["item"], None), (f"{glyph}  {r['now'].replace('★ ', '')} → {r['to'].replace('★ ', '')}", color),
-                                            (r["amount"], None), (_cube_mesos(r["mesos"]), None), (_cube_mesos(r["median"]), None), (f"+{r['gain']:.3f}%", None), (_cube_mesos(r["per"]), price),
+                                            (r["amount"], _sf_risk(r["chance"])[0] if r.get("chance") is not None else None), (_cube_mesos(r["mesos"]), None), (_cube_mesos(r["median"]), None), (f"+{r['gain']:.3f}%", None), (_cube_mesos(r["per"]), price),
                                             (total[0], None), (total[1], None))):
                 cell = QTableWidgetItem(text)
                 if c > 2:
@@ -13843,13 +15182,18 @@ class BossTrackerApp(QMainWindow):
         self.up_info.setText(
             "<table cellspacing='0' cellpadding='3'>" + line("Average", f"<span style='color:#f0c040'>{_cube_mesos(r['mesos'])}</span>", r["amount"])
             + "".join(line(name, _cube_mesos(mesos), many) for name, (mesos, many) in luck) + "</table><br>"
-            + "<table cellspacing='0' cellpadding='3'>" + line("Damage", f"<span style='color:#2ecc71'>+{r['gain']:.3f}%</span>")
-            + line("1B gives", f"+{1e9 / r['per']:.4f}%") + "".join(line(a, esc(b)) for a, b in r["facts"]) + "</table>"
-            + (f"<br><b>Tap it like this:</b><br><span style='color:#7fd4ff'>{r['plan']}</span>" if r["kind"] == "star" else ""))
+            + "<table cellspacing='0' cellpadding='3'>" + line("Final damage", f"<span style='color:#2ecc71'>+{r['gain']:.3f}%</span>")
+            + line("1B gives", f"+{1e9 / r['per']:.4f}%") + "".join(line(a, esc(b)) for a, b in r["facts"]) + "</table>")
         star = r["kind"] == "star"
         self.up_spare_box.setVisible(star)
+        self.up_plan_box.setVisible(star)
         if star:
             self._up_loading = True
+            self.up_plan.setItemText(0, f"General plan ({self._sf_strategy(self.sf_options)})")
+            self.up_plan.setCurrentIndex(max(self.up_plan.findData(r["strategy"]), 0))
+            self.up_ladder.setChecked(r["ladder"])
+            self.up_tap.setText(f"<b style='color:#e0e0e0'>Tap {'the copy' if r['ladder'] else 'it'} like this, from {r['from']}★:</b><br><span style='color:#7fd4ff'>"
+                                + r["plan"].replace(" · ", "<br>") + "</span>")
             self.up_spare.setValue(r["spare"] / 1e6)
             self._up_loading = False
         self.up_done_btn.setText(f"I got it, now it's {r['to']}" if star else "I got it, scan the item")
@@ -13900,11 +15244,25 @@ class BossTrackerApp(QMainWindow):
         lay.addWidget(body)
         d.open()
 
-    def _up_spare_changed(self, millions):
-        rec = self.char_star_setups.setdefault(self.up_char_combo.currentData(), {}).setdefault(self._up_row()["slot"], {})
-        rec["spare"] = round(millions * 1e6)
+    def _up_store(self, **changes):
+        self.char_star_setups.setdefault(self.up_char_combo.currentData(), {}).setdefault(self._up_row()["slot"], {}).update(changes)
         self.save_data()
         self._up_refresh()
+
+    def _up_spare_changed(self, millions):
+        self._up_store(spare=round(millions * 1e6))
+
+    def _up_plan_changed(self, name):
+        """Another way of tapping for the selected star upgrade only; "" = the general plan."""
+        cid, r = self.up_char_combo.currentData(), self._up_row()
+        if name == "My own":  # every star is picked on the Star Force tab, starting from the plan in use
+            self._up_goto(cid, r)
+            self._sf_set_strategy(name)
+        elif name:
+            self._up_store(strategy=name)
+        else:
+            self._sf_plan_reset(cid, r["slot"])
+            self._up_refresh()
 
     def _up_goto(self, cid, r):
         """Open this item in its own calculator, for the same character."""
@@ -13923,6 +15281,7 @@ class BossTrackerApp(QMainWindow):
             rec = self.char_star_setups.setdefault(cid, {}).setdefault(r["slot"], {})
             rec["stars"] = r["goal"]
             rec.pop("goal", None)
+            rec.pop("side", None)  # the copy is the worn item now, the next ladder starts with a fresh one
             if r["slot"] in self.char_gear.get(cid, {}):
                 self.char_gear[cid][r["slot"]]["stars"] = r["goal"]
             self.save_data()
@@ -14409,7 +15768,7 @@ class BossTrackerApp(QMainWindow):
         lay.addLayout(row)
 
         h("2) Your maplescouter preset (optional)")
-        lay.addWidget(small("The scan fills in the stat numbers. Buffs, link skills, HEXA cores, seed rings and so on can't be "
+        lay.addWidget(small("The scan fills in the stat numbers. Your skill rings come from the Character Scan. Buffs, link skills and so on can't be "
                             "read from the game — they come from the built-in base preset, or load your own maplescouter preset to use yours."))
         row = QHBoxLayout()
         b = QPushButton("📂 Load preset…")
@@ -14436,21 +15795,6 @@ class BossTrackerApp(QMainWindow):
 
         h("4) Check and export")
         lay.addWidget(small("Fix anything the scan misread (double-click a value), then export."))
-        self.sc_table = QTableWidget(len(SCOUTER_FIELDS), 2)
-        self.sc_table.setHorizontalHeaderLabels(["Stat", "Value"])
-        self.sc_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        self.sc_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Fixed)
-        self.sc_table.setColumnWidth(1, 160)
-        self.sc_table.verticalHeader().setVisible(False)
-        self.sc_table.setMaximumWidth(620)
-        self.sc_table.setMinimumHeight(30 * len(SCOUTER_FIELDS) + 30)  # every row visible; the page scrolls
-        self.sc_table.setStyleSheet(self.flame_table.styleSheet())
-        for r, (_k, label) in enumerate(SCOUTER_FIELDS):
-            it = QTableWidgetItem(label)
-            it.setFlags(it.flags() & ~Qt.ItemFlag.ItemIsEditable)
-            self.sc_table.setItem(r, 0, it)
-        self.sc_table.itemChanged.connect(self._sc_cell_edited)
-        lay.addWidget(self.sc_table)
         row = QHBoxLayout()
         b = QPushButton("💾 Export JSON")
         b.setStyleSheet(btn_css)
@@ -14459,6 +15803,21 @@ class BossTrackerApp(QMainWindow):
         self.sc_export_lbl = small("")
         row.addWidget(self.sc_export_lbl, 1)
         lay.addLayout(row)
+        self.sc_table = QTableWidget(len(SCOUTER_FIELDS) + len(SC_RINGS) + 1, 2)
+        self.sc_table.setHorizontalHeaderLabels(["Stat", "Value"])
+        self.sc_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        self.sc_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Fixed)
+        self.sc_table.setColumnWidth(1, 160)
+        self.sc_table.verticalHeader().setVisible(False)
+        self.sc_table.setMaximumWidth(620)
+        self.sc_table.setMinimumHeight(30 * self.sc_table.rowCount() + 30)  # every row visible; the page scrolls
+        self.sc_table.setStyleSheet(self.flame_table.styleSheet())
+        for r, label in enumerate([x for _k, x in SCOUTER_FIELDS] + [f"{name} · level" for _k, _s, name in SC_RINGS] + ["Wild Hunter level (Legion)"]):
+            it = QTableWidgetItem(label)
+            it.setFlags(it.flags() & ~Qt.ItemFlag.ItemIsEditable)
+            self.sc_table.setItem(r, 0, it)
+        self.sc_table.itemChanged.connect(self._sc_cell_edited)
+        lay.addWidget(self.sc_table)
         lay.addStretch()
 
         self.sc_char_combo.currentIndexChanged.connect(lambda _i: self._sc_load_char())
@@ -14501,7 +15860,7 @@ class BossTrackerApp(QMainWindow):
         rec = self._sc_rec()
         p = rec.get("preset")
         self.sc_preset_lbl.setText(f"Using: {p.get('label') or 'your preset'} (saved {str(p.get('savedAt', ''))[:10]})" if p else
-                                   "None loaded — common buffs and links are filled in. Set seed rings and the rest in maplescouter.")
+                                   "None loaded — common buffs and links are filled in. Set the rest in maplescouter.")
         self._sc_fill_table()
         self._sc_job_info()
 
@@ -14529,13 +15888,47 @@ class BossTrackerApp(QMainWindow):
         self._sc_loading = True
         for r, (k, _l) in enumerate(SCOUTER_FIELDS):
             self.sc_table.setItem(r, 1, QTableWidgetItem(str(vals.get(k, ""))))
+        rings = self._sc_rings() if self._sc_char() else {}
+        preset = ((self._sc_rec().get("preset") or {}) if self._sc_char() else {}).get("data", {}).get("special", {})
+        for r, (k, special, _n) in enumerate(SC_RINGS, len(SCOUTER_FIELDS)):
+            self.sc_table.setItem(r, 1, QTableWidgetItem(rings.get(k) or str(preset.get(special, "")).replace("0", "")))
+        self.sc_table.setItem(self.sc_table.rowCount() - 1, 1, QTableWidgetItem(str(self.equiv_options.get("wildhunter") or "")))
         self._sc_loading = False
+
+    def _sc_rings(self):
+        """{ring: level} of the worn skill rings: typed in the table, else from the Character Scan ("" = worn, not read)."""
+        cid, out = self.sc_char_combo.currentData(), {}
+        for slot in ("Ring 1", "Ring 2", "Ring 3", "Ring 4", "Skill Ring"):
+            name = re.sub("[^a-z]", "", self.char_gear.get(cid, {}).get(slot, {}).get("name", "").lower())
+            key = next((k for k, _s, n in SC_RINGS if re.sub("[^a-z]", "", n.lower()) in name), None)
+            if key:
+                path, out[key] = self._gear_icon(cid, slot), ""
+                if path:
+                    try:
+                        with Image.open(path) as im:
+                            out[key] = _ring_level(np.asarray(im.convert("RGB")))
+                    except OSError:
+                        pass
+        return {**out, **self._sc_rec().get("rings", {})}
 
     def _sc_cell_edited(self, item):
         if self._sc_loading or item.column() != 1 or self._sc_char() is None:
             return
-        k = SCOUTER_FIELDS[item.row()][0]
         v = item.text().strip().replace(",", "").rstrip("%")
+        if item.row() == self.sc_table.rowCount() - 1:  # the Wild Hunter, for the whole account
+            self._set_wild_hunter(int(v) if re.fullmatch(r"[0-9]{1,3}", v) else 0)
+            self._sc_fill_table()
+            return
+        if item.row() >= len(SCOUTER_FIELDS):  # a ring: 0 = not worn, empty = back to what the scan read
+            k, typed = SC_RINGS[item.row() - len(SCOUTER_FIELDS)][0], self._sc_rec().setdefault("rings", {})
+            if v in tuple("0123456"):
+                typed[k] = v
+            else:
+                typed.pop(k, None)
+            self.save_data()
+            self._sc_fill_table()
+            return
+        k = SCOUTER_FIELDS[item.row()][0]
         self._sc_rec().setdefault("vals", {})[k] = v
         self.save_data()
 
@@ -14555,6 +15948,9 @@ class BossTrackerApp(QMainWindow):
             return
         rec = self._sc_rec()
         rec["preset"], rec["preset_job"] = data, self.sc_job_combo.currentData()
+        wild = str(data["data"]["stat"].get("wildhunterUnion") or "")
+        if re.fullmatch(r"[0-9]{1,3}", wild) and not self.equiv_options.get("wildhunter"):
+            self._set_wild_hunter(wild)
         if not rec.get("vals"):  # nothing scanned yet: show the preset's numbers
             st, es = data["data"]["stat"], data["data"].get("entireStat", {})
             hx, hs = data["data"].get("hexa", {}), data["data"].get("huntSkill", {})
@@ -14567,7 +15963,7 @@ class BossTrackerApp(QMainWindow):
     def _sc_start(self, part=None):
         """part: only the "stats" steps or only the "hexa" step; None = everything."""
         c = self._sc_char()
-        if c is None or self._sc is not None or self._gear is not None:
+        if c is None or self._sc is not None or self._gear is not None or self._inv is not None:
             return
         if getattr(self, "_sc_pool", None) is None:
             from concurrent.futures import ThreadPoolExecutor
@@ -14604,7 +16000,7 @@ class BossTrackerApp(QMainWindow):
         if area:
             scr = area[0].geometry()
         panel.move(scr.x() + scr.width() - panel.width() - 30, scr.y() + 60)
-        panel.closeEvent = lambda e: (e.accept(), self._sc_finish(stopped=True) if self._sc else None)
+        panel.closeEvent = _on_close(lambda: self._sc_finish(stopped=True) if self._sc else None)
         self._sc.update(panel=panel, now=now, list=lst)
         panel.show()
         self._sc["timer"] = QTimer(self)
@@ -14894,6 +16290,14 @@ class BossTrackerApp(QMainWindow):
                 d.setdefault("hexa", {})[k] = v
             else:
                 (es if k in _PURE_LOWER else st)[k] = v
+        if self.equiv_options.get("wildhunter"):
+            st["wildhunterUnion"] = str(self.equiv_options["wildhunter"])
+        rings = self._sc_rings()
+        for k, special, _n in SC_RINGS:
+            if rings.get(k):
+                d.setdefault("seedRing", {}).setdefault(k, {"efficiency": 0})["level"] = rings[k]
+                if special:
+                    d.setdefault("special", {})[special] = rings[k]
         if not rec.get("preset") or rec.get("preset_job") != job:
             st["myClass"] = SCOUTER_KR_CLASS.get(job, st.get("myClass", ""))
         main, sub, ssub, _att = _sc_stats(job)
@@ -14920,7 +16324,9 @@ class BossTrackerApp(QMainWindow):
         except OSError as e:
             self.sc_export_lbl.setText(f"Couldn't save: {e}")
             return
-        self.sc_export_lbl.setText(f"Saved {path} — import it in maplescouter.")
+        unread = [n for k, _s, n in SC_RINGS if rings.get(k) == ""]
+        self.sc_export_lbl.setText(f"Saved {path} — import it in maplescouter." + (
+            f" No level for {', '.join(unread)}: type it at the bottom of the table and export again." if unread else ""))
 
     def build_boss_info_page(self):
         page = QWidget()
@@ -15458,6 +16864,8 @@ class BossTrackerApp(QMainWindow):
         if char_id in self.pitched_tracked_chars:
             self.pitched_tracked_chars.remove(char_id)
         self.char_completed_weeks = {k for k in self.char_completed_weeks if not k.startswith(f"{char_id}|")}
+        self.boss_scans = {k: v for k, v in self.boss_scans.items() if not k.startswith(f"{char_id}|")}
+        self.opt_skip.pop(str(char_id), None)
         self.seren_completed_weeks = {k for k in self.seren_completed_weeks if not k.startswith(f"{char_id}|")}
         for tasks in list(self.char_tasks.values()) + [self.global_tasks]:
             for task in tasks:

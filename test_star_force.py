@@ -86,6 +86,27 @@ def test_ways_and_balanced():
     assert full({17: "S"}, 24, {"16": 2}) == {15: 1, 16: 2, 17: "S"}
 
 
+def test_chance_with_spares():
+    steps = main._sf_solve(23, 24, 200, "", 0.0, 4)["steps"]
+    need = main._sf_luck(23, steps, 0, main._SF_PERCENT)[1]
+    ok, boom = main._SF_RATES[23]
+    assert main._sf_chance(need, 0) == int(100 * ok / (ok + boom))  # no spares: it has to work before the first boom
+    chances = [main._sf_chance(need, n) for n in range(60)]
+    assert chances == sorted(chances) and (chances[3], chances[10]) == (65, 91)  # (a simulation of 20,000 players: 65.2%, 91.1%)
+    assert [main._sf_chance_text(x) for x in (0, 36, 99)] == ["under 1%", "36%", "99%+"]
+    assert [main._sf_risk(x)[1] for x in (80, 79, 50, 49)] == ["safe", "a gamble", "a gamble", "a big gamble"]
+
+
+def test_ladder():
+    worn = main._sf_ladder({"stars": 23})
+    assert (worn["ladder"], worn["from"]) == (False, 23)
+    assert main._sf_ladder({"stars": 23, "ladder": True})["from"] == 0  # a fresh copy on the side
+    assert main._sf_ladder({"stars": 23, "ladder": True, "side": 17})["from"] == 17
+    assert main._sf_ladder({"stars": 20, "ladder": True, "side": 22})["from"] == 20  # never more than the worn item
+    fresh, direct = main._sf_solve(0, 24, 200), main._sf_solve(23, 24, 200)
+    assert fresh["mesos"] > direct["mesos"] and fresh["booms"] > direct["booms"]
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):
